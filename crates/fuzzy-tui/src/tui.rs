@@ -185,6 +185,14 @@ mod tests {
     }
 
     #[test]
+    fn expand_tabs_pads_to_next_stop() {
+        assert_eq!(expand_tabs("a\tb", 8, 0), "a       b");
+        assert_eq!(expand_tabs("ab\tcd", 4, 0), "ab  cd");
+        assert_eq!(expand_tabs("\tx", 4, 2), "  x");
+        assert_eq!(expand_tabs("nope", 8, 0), "nope");
+    }
+
+    #[test]
     fn truncate_drops_with_ellipsis() {
         assert_eq!(truncate_to_width("hello world", 11, ".."), "hello world");
         assert_eq!(truncate_to_width("hello world", 7, ".."), "hello..");
@@ -267,6 +275,8 @@ pub struct InteractiveOptions {
     pub no_bold: bool,
     /// Use ASCII pointer/marker glyphs only.
     pub no_unicode: bool,
+    /// Tab stop width in display columns.
+    pub tabstop: u16,
 }
 
 impl Default for InteractiveOptions {
@@ -295,6 +305,7 @@ impl Default for InteractiveOptions {
             highlight_line: false,
             no_bold: false,
             no_unicode: false,
+            tabstop: 8,
         }
     }
 }
@@ -373,6 +384,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.highlight_line = opts.highlight_line;
     state.no_bold = opts.no_bold;
     state.no_unicode = opts.no_unicode;
+    state.tabstop = opts.tabstop.max(1);
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -482,6 +494,8 @@ struct State {
     no_bold: bool,
     /// ASCII-only pointer/marker glyphs.
     no_unicode: bool,
+    /// Tab stop width.
+    tabstop: u16,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
 }
@@ -533,6 +547,7 @@ impl State {
             highlight_line: false,
             no_bold: false,
             no_unicode: false,
+            tabstop: 8,
             cursor_pos: 0,
         };
         s.refresh_hits();
@@ -987,11 +1002,22 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
         } else {
             state.decorations.get(hit.line_idx).map(|v| v.as_slice())
         };
-        let positions = if projected { None } else { hit.positions.as_deref() };
-        // Truncate the line to fit. Available width = inner_width
-        // minus the 4 columns we already used for "> * ".
+        // Tab expansion changes column positions, so when the line
+        // contains tabs we conservatively drop the per-rune highlight
+        // (the matcher's positions point into the un-expanded line).
+        let has_tab = line.contains('\t');
+        let positions = if projected || has_tab { None } else { hit.positions.as_deref() };
+        // Expand tabs first, then truncate. Available width =
+        // inner_width minus the 4 columns we already used for "> * ".
         let visible_cols = (geom.inner_width as usize).saturating_sub(4);
-        let line_to_render = truncate_to_width(line, visible_cols, &state.ellipsis);
+        let expanded;
+        let line_for_render: &str = if has_tab {
+            expanded = expand_tabs(line, state.tabstop, 0);
+            &expanded
+        } else {
+            line
+        };
+        let line_to_render = truncate_to_width(line_for_render, visible_cols, &state.ellipsis);
         write_with_positions(
             out,
             &line_to_render,
@@ -1053,6 +1079,34 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     out.queue(cursor::MoveTo(cursor_col as u16, row_at(prompt_row)))?;
     out.queue(cursor::Show)?;
     Ok(())
+}
+
+/// Expand `\t` characters in `s` to spaces, padding to the next
+/// multiple of `tabstop` display columns. `start_col` is the column
+/// where the rendered string begins (so a tab at position 0 with
+/// tabstop 8 produces 8 spaces, but with start_col=4 it produces 4).
+fn expand_tabs(s: &str, tabstop: u16, start_col: usize) -> String {
+    if tabstop == 0 || !s.contains('\t') {
+        return s.to_string();
+    }
+    let ts = tabstop as usize;
+    let mut out = String::with_capacity(s.len());
+    let mut col = start_col;
+    for c in s.chars() {
+        if c == '\t' {
+            let next = ((col / ts) + 1) * ts;
+            let n = next - col;
+            for _ in 0..n {
+                out.push(' ');
+            }
+            col = next;
+        } else {
+            let w = c.width().unwrap_or(0);
+            out.push(c);
+            col += w;
+        }
+    }
+    out
 }
 
 /// Truncate `s` so its display width is at most `cols`, appending

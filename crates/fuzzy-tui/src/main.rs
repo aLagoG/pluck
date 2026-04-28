@@ -208,6 +208,11 @@ struct Cli {
     /// marker characters.
     #[arg(long)]
     no_unicode: bool,
+
+    /// Tab stop in display columns (default 8). Tabs in input lines
+    /// expand to the next multiple of this value.
+    #[arg(long, default_value_t = 8)]
+    tabstop: u16,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -695,6 +700,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             highlight_line: cli.highlight_line,
             no_bold: cli.no_bold,
             no_unicode: cli.no_unicode,
+            tabstop: cli.tabstop.max(1),
         },
     );
     match outcome {
