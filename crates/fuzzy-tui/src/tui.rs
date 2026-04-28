@@ -83,6 +83,81 @@ impl BorderStyle {
     }
 }
 
+/// Where the preview pane sits relative to the result list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewPlacement {
+    Right,
+    Left,
+    Up,
+    Down,
+}
+
+/// How big the preview pane is, expressed as a fraction of the
+/// available area or a fixed cell count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewSize {
+    /// Percentage of the inner area (1..=99).
+    Percent(u16),
+    /// Fixed number of rows (for Up/Down) or columns (for Left/Right).
+    Cells(u16),
+}
+
+/// Parsed `--preview-window` spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewWindow {
+    pub placement: PreviewPlacement,
+    pub size: PreviewSize,
+}
+
+impl Default for PreviewWindow {
+    fn default() -> Self {
+        Self {
+            placement: PreviewPlacement::Right,
+            size: PreviewSize::Percent(50),
+        }
+    }
+}
+
+impl PreviewWindow {
+    /// Parse `[POSITION][:SIZE]`, e.g. `right:50%`, `down:10`,
+    /// `left`, `:30%`. Default position is `right`, default size 50%.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut placement = PreviewPlacement::Right;
+        let mut size = PreviewSize::Percent(50);
+        let (pos, sz) = match spec.split_once(':') {
+            Some((p, s)) => (p, Some(s)),
+            None => (spec, None),
+        };
+        let pos = pos.trim();
+        if !pos.is_empty() {
+            placement = match pos.to_ascii_lowercase().as_str() {
+                "right" => PreviewPlacement::Right,
+                "left" => PreviewPlacement::Left,
+                "up" | "top" => PreviewPlacement::Up,
+                "down" | "bottom" => PreviewPlacement::Down,
+                other => return Err(format!("unknown position {other:?}")),
+            };
+        }
+        if let Some(s) = sz {
+            let s = s.trim();
+            if let Some(pct) = s.strip_suffix('%') {
+                let n: u16 = pct.parse().map_err(|e| format!("invalid percent {s:?}: {e}"))?;
+                if !(1..=99).contains(&n) {
+                    return Err(format!("preview size {n}% must be between 1 and 99"));
+                }
+                size = PreviewSize::Percent(n);
+            } else {
+                let n: u16 = s.parse().map_err(|e| format!("invalid size {s:?}: {e}"))?;
+                if n == 0 {
+                    return Err("preview size must be > 0".into());
+                }
+                size = PreviewSize::Cells(n);
+            }
+        }
+        Ok(Self { placement, size })
+    }
+}
+
 /// How the status line is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoMode {
@@ -247,6 +322,30 @@ mod tests {
     }
 
     #[test]
+    fn preview_window_parses_variants() {
+        let w = PreviewWindow::parse("right:50%").unwrap();
+        assert_eq!(w.placement, PreviewPlacement::Right);
+        assert_eq!(w.size, PreviewSize::Percent(50));
+        let w = PreviewWindow::parse("down:10").unwrap();
+        assert_eq!(w.placement, PreviewPlacement::Down);
+        assert_eq!(w.size, PreviewSize::Cells(10));
+        let w = PreviewWindow::parse("left").unwrap();
+        assert_eq!(w.placement, PreviewPlacement::Left);
+        assert_eq!(w.size, PreviewSize::Percent(50));
+        assert!(PreviewWindow::parse("right:0%").is_err());
+        assert!(PreviewWindow::parse("right:200%").is_err());
+        assert!(PreviewWindow::parse("nope:50%").is_err());
+    }
+
+    #[test]
+    fn shell_quote_handles_quotes() {
+        assert_eq!(shell_quote("foo"), "'foo'");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
     fn expand_tabs_pads_to_next_stop() {
         assert_eq!(expand_tabs("a\tb", 8, 0), "a       b");
         assert_eq!(expand_tabs("ab\tcd", 4, 0), "ab  cd");
@@ -347,6 +446,12 @@ pub struct InteractiveOptions {
     /// emit Outcome::Selected and remember which key triggered it so
     /// the caller can prefix the output.
     pub expect_keys: Vec<Key>,
+    /// Optional preview command. `{}` in the string is replaced with
+    /// the cursor item (shell-quoted) and the output is shown in a
+    /// side pane.
+    pub preview_cmd: Option<String>,
+    /// Where the preview pane sits and how big it is.
+    pub preview_window: PreviewWindow,
 }
 
 impl Default for InteractiveOptions {
@@ -379,6 +484,8 @@ impl Default for InteractiveOptions {
             mouse: true,
             bindings: Vec::new(),
             expect_keys: Vec::new(),
+            preview_cmd: None,
+            preview_window: PreviewWindow::default(),
         }
     }
 }
@@ -471,6 +578,8 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.tabstop = opts.tabstop.max(1);
     state.bindings = opts.bindings.into_iter().collect();
     state.expect_keys = opts.expect_keys;
+    state.preview_cmd = opts.preview_cmd;
+    state.preview_window = opts.preview_window;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -631,6 +740,12 @@ struct State {
     bindings: std::collections::HashMap<Key, Vec<KeyAction>>,
     /// Extra accept keys (`--expect`).
     expect_keys: Vec<Key>,
+    /// Optional preview command template.
+    preview_cmd: Option<String>,
+    /// Preview pane placement + size.
+    preview_window: PreviewWindow,
+    /// Cached preview output, with the line_idx it was generated for.
+    preview_cache: Option<(usize, String)>,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
     /// Last-rendered list viewport — terminal-row of the first list
@@ -697,6 +812,9 @@ impl State {
             tabstop: 8,
             bindings: std::collections::HashMap::new(),
             expect_keys: Vec::new(),
+            preview_cmd: None,
+            preview_window: PreviewWindow::default(),
+            preview_cache: None,
             cursor_pos: 0,
             last_list_view: ListView::default(),
         };
@@ -1074,7 +1192,16 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
         draw_border(out, state, &geom)?;
     }
 
-    // Reserve rows inside the inner area: 1 for prompt, 1 for status
+    // Refresh the preview cache for the current cursor item.
+    refresh_preview(state);
+
+    // Render the preview pane (if any) before computing list rows so
+    // any errors short-circuit before we touch the list.
+    if state.preview_cmd.is_some() {
+        render_preview(out, state, &geom)?;
+    }
+
+    // Reserve rows inside the LIST area: 1 for prompt, 1 for status
     // if visible, header_lines.len() for header.
     let header_rows = state.header_lines.len();
     let status_visible = matches!(state.info, InfoMode::Default);
@@ -1082,7 +1209,7 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
     // Each item occupies (1 + gap) rows; the trailing gap of the last
     // visible item doesn't count.
     let row_stride = 1usize + state.gap as usize;
-    let raw_list_rows = (geom.inner_height as usize)
+    let raw_list_rows = (geom.list_height as usize)
         .saturating_sub(1) // prompt
         .saturating_sub(status_rows)
         .saturating_sub(header_rows);
@@ -1119,9 +1246,12 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
         (list_start, status_row, prompt_row, header_start)
     };
 
-    // Helper to translate inner-relative coords into terminal coords.
-    let row_at = |inner_row: u16| geom.inner_top + inner_row;
-    let inner_left = geom.inner_left;
+    // Helper to translate list-relative coords into terminal coords.
+    // (For everything below, `inner_*` becomes `list_*` so the preview
+    // pane area is left untouched.)
+    let row_at = |list_row: u16| geom.list_top + list_row;
+    let inner_left = geom.list_left;
+    let pane_w = geom.list_width;
 
     let first = if state.cursor >= list_items_capacity {
         state.cursor + 1 - list_items_capacity
@@ -1137,7 +1267,7 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
     // List items, with `gap` blank rows between each pair.
     for slot in 0..list_items_capacity {
         let inner_row = list_start + (slot * row_stride) as u16;
-        clear_row(out, inner_left, row_at(inner_row), geom.inner_width)?;
+        clear_row(out, inner_left, row_at(inner_row), pane_w)?;
         let item_idx = first + slot;
         let Some(hit) = state.hits.get(item_idx) else { continue };
         let cursor_here = item_idx == state.cursor;
@@ -1196,7 +1326,7 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
         let positions = if projected || has_tab { None } else { hit.positions.as_deref() };
         // Expand tabs first, then truncate. Available width =
         // inner_width minus the 4 columns we already used for "> * ".
-        let visible_cols = (geom.inner_width as usize).saturating_sub(4);
+        let visible_cols = (pane_w as usize).saturating_sub(4);
         let expanded;
         let line_for_render: &str = if has_tab {
             expanded = expand_tabs(line, state.tabstop, 0);
@@ -1224,7 +1354,7 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
 
     // Header lines.
     for (i, hline) in state.header_lines.iter().enumerate() {
-        clear_row(out, inner_left, row_at(header_start + i as u16), geom.inner_width)?;
+        clear_row(out, inner_left, row_at(header_start + i as u16), pane_w)?;
         out.queue(SetForegroundColor(state.theme.header))?;
         out.queue(Print(hline))?;
         out.queue(ResetColor)?;
@@ -1239,14 +1369,14 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
     };
     let status_text = format!("{}/{}{}", matched, total, mark_suffix);
     if status_row != u16::MAX {
-        clear_row(out, inner_left, row_at(status_row), geom.inner_width)?;
+        clear_row(out, inner_left, row_at(status_row), pane_w)?;
         out.queue(SetForegroundColor(state.theme.info))?;
         out.queue(Print(format!("  {status_text}")))?;
         out.queue(ResetColor)?;
     }
 
     // Prompt.
-    clear_row(out, inner_left, row_at(prompt_row), geom.inner_width)?;
+    clear_row(out, inner_left, row_at(prompt_row), pane_w)?;
     out.queue(SetForegroundColor(state.theme.prompt))?;
     out.queue(Print(&state.prompt))?;
     out.queue(ResetColor)?;
@@ -1437,6 +1567,113 @@ fn handle_mouse(state: &mut State, m: MouseEvent) -> Option<Action> {
     }
 }
 
+/// Re-run the preview command for the current cursor item if the
+/// cache is stale. Synchronous: blocks the event loop until the child
+/// exits. That's a known limitation for the first cut — fast commands
+/// (head/cat/bat) feel fine; slow commands stall the UI between
+/// keystrokes. Async refresh + cancellation is a follow-up.
+fn refresh_preview(state: &mut State) {
+    let Some(template) = state.preview_cmd.as_deref() else { return };
+    if state.hits.is_empty() {
+        state.preview_cache = None;
+        return;
+    }
+    let line_idx = state.hits[state.cursor].line_idx;
+    if matches!(state.preview_cache, Some((idx, _)) if idx == line_idx) {
+        return;
+    }
+    let item = &state.inputs[line_idx];
+    let cmd = template.replace("{}", &shell_quote(item));
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let body = match output {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Err(e) => format!("[preview error: {e}]"),
+    };
+    state.preview_cache = Some((line_idx, body));
+}
+
+/// POSIX-style single-quote escape, what fzf uses for `{}` substitution.
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\'' {
+            // End the quoted run, emit an escaped quote, restart.
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Render the cached preview output into the preview pane. Each line
+/// of the captured stdout becomes one row, truncated to fit the pane
+/// width and ANSI-passthrough preserved.
+fn render_preview<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Result<()> {
+    if geom.preview_width == 0 || geom.preview_height == 0 {
+        return Ok(());
+    }
+    // Draw the separator first (a single column or row between list
+    // and preview). Use the theme's border colour.
+    out.queue(SetForegroundColor(state.theme.border))?;
+    match state.preview_window.placement {
+        PreviewPlacement::Right => {
+            for r in geom.preview_top..(geom.preview_top + geom.preview_height) {
+                out.queue(cursor::MoveTo(geom.preview_left - 1, r))?;
+                out.queue(Print('│'))?;
+            }
+        }
+        PreviewPlacement::Left => {
+            for r in geom.preview_top..(geom.preview_top + geom.preview_height) {
+                out.queue(cursor::MoveTo(geom.preview_left + geom.preview_width, r))?;
+                out.queue(Print('│'))?;
+            }
+        }
+        PreviewPlacement::Up => {
+            out.queue(cursor::MoveTo(geom.preview_left, geom.preview_top + geom.preview_height))?;
+            for _ in 0..geom.preview_width {
+                out.queue(Print('─'))?;
+            }
+        }
+        PreviewPlacement::Down => {
+            out.queue(cursor::MoveTo(geom.preview_left, geom.preview_top - 1))?;
+            for _ in 0..geom.preview_width {
+                out.queue(Print('─'))?;
+            }
+        }
+    }
+    out.queue(ResetColor)?;
+
+    // Body. Each visible line is dumped verbatim (including its ANSI)
+    // into the appropriate row, padded to the pane width.
+    let body = state
+        .preview_cache
+        .as_ref()
+        .map(|(_, b)| b.as_str())
+        .unwrap_or("");
+    for (i, line) in body.split('\n').enumerate() {
+        if i as u16 >= geom.preview_height {
+            break;
+        }
+        let row = geom.preview_top + i as u16;
+        clear_row(out, geom.preview_left, row, geom.preview_width)?;
+        // crossterm's Print sends bytes verbatim — ANSI in `line`
+        // passes through. We don't truncate inside SGR runs, so very
+        // wide lines may bleed past the pane on the right; acceptable
+        // for v1, refine later.
+        out.queue(Print(line))?;
+        // Trailing reset so input ANSI doesn't leak into the next row.
+        out.queue(Print("\x1b[0m"))?;
+    }
+    Ok(())
+}
+
 /// Top row of the TUI pane (so it sits flush against the bottom of
 /// the terminal). Recomputed on resize so the pane stays anchored.
 fn compute_top(height: u16) -> io::Result<u16> {
@@ -1451,12 +1688,17 @@ struct Geom {
     pane_left: u16,
     pane_width: u16,
     pane_height: u16,
-    /// Inner content area (after border + padding) — where the list,
-    /// header, status, and prompt rows render.
-    inner_top: u16,
-    inner_left: u16,
-    inner_width: u16,
-    inner_height: u16,
+    /// List sub-rect within the inner area. When no preview is
+    /// configured this equals the inner area.
+    list_top: u16,
+    list_left: u16,
+    list_width: u16,
+    list_height: u16,
+    /// Preview sub-rect; zero-sized when no preview is configured.
+    preview_top: u16,
+    preview_left: u16,
+    preview_width: u16,
+    preview_height: u16,
 }
 
 fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
@@ -1479,16 +1721,71 @@ fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
         .saturating_sub(border_inset * 2)
         .saturating_sub(p.top)
         .saturating_sub(p.bottom);
+    // Split the inner area for the preview pane.
+    let (list_top, list_left, list_width, list_height,
+         preview_top, preview_left, preview_width, preview_height) =
+        if state.preview_cmd.is_some() {
+            split_for_preview(
+                inner_top, inner_left, inner_width, inner_height,
+                state.preview_window,
+            )
+        } else {
+            (inner_top, inner_left, inner_width, inner_height, 0, 0, 0, 0)
+        };
+
     Ok(Geom {
         pane_top,
         pane_left,
         pane_width,
         pane_height,
-        inner_top,
-        inner_left,
-        inner_width,
-        inner_height,
+        list_top,
+        list_left,
+        list_width,
+        list_height,
+        preview_top,
+        preview_left,
+        preview_width,
+        preview_height,
     })
+}
+
+/// Split a rectangle for the preview pane. Returns
+/// `(list_top, list_left, list_w, list_h, preview_top, preview_left,
+/// preview_w, preview_h)`. Reserves one separator row/column.
+fn split_for_preview(
+    top: u16, left: u16, w: u16, h: u16, win: PreviewWindow,
+) -> (u16, u16, u16, u16, u16, u16, u16, u16) {
+    let along_horizontal = matches!(
+        win.placement,
+        PreviewPlacement::Right | PreviewPlacement::Left
+    );
+    let total = if along_horizontal { w } else { h };
+    let preview = match win.size {
+        PreviewSize::Percent(p) => (total as u32 * p as u32 / 100) as u16,
+        PreviewSize::Cells(n) => n.min(total.saturating_sub(1)),
+    }
+    .max(1)
+    .min(total.saturating_sub(1));
+    let list_main = total.saturating_sub(preview).saturating_sub(1); // 1 for separator
+
+    match win.placement {
+        PreviewPlacement::Right => (
+            top, left, list_main, h,
+            top, left + list_main + 1, preview, h,
+        ),
+        PreviewPlacement::Left => (
+            top, left + preview + 1, list_main, h,
+            top, left, preview, h,
+        ),
+        PreviewPlacement::Down => (
+            top, left, w, list_main,
+            top + list_main + 1, left, w, preview,
+        ),
+        PreviewPlacement::Up => (
+            top + preview + 1, left, w, list_main,
+            top, left, w, preview,
+        ),
+    }
 }
 
 /// Clear `width` columns at `(col, row)` and leave the cursor parked

@@ -232,6 +232,20 @@ struct Cli {
     /// "what did the user actually press?".
     #[arg(long)]
     expect: Option<String>,
+
+    /// Shell command to run on the cursor item. `{}` in the command is
+    /// replaced with the item's text (shell-quoted). Output is shown
+    /// in a side pane and refreshed on every cursor move.
+    /// Example: `--preview 'bat --color=always {}'`
+    #[arg(long)]
+    preview: Option<String>,
+
+    /// Where the preview pane sits and how big it is.
+    /// Format: `[POSITION][:SIZE]` where POSITION is `right` (default),
+    /// `left`, `up`, or `down`, and SIZE is a percentage like `50%`
+    /// or a fixed column/row count like `30`.
+    #[arg(long, default_value = "right:50%")]
+    preview_window: String,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -756,6 +770,14 @@ fn run_interactive(cli: &Cli) -> ExitCode {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("fuzzy-tui: --expect: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            preview_cmd: cli.preview.clone(),
+            preview_window: match tui::PreviewWindow::parse(&cli.preview_window) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("fuzzy-tui: --preview-window: {e}");
                     return ExitCode::from(2);
                 }
             },
