@@ -466,6 +466,10 @@ pub struct InteractiveOptions {
     /// Loaded query history (oldest first). The
     /// `previous-history` / `next-history` actions walk this list.
     pub history: Vec<String>,
+    /// Optional channel that streams more input lines in. The event
+    /// loop drains it each tick and appends to the matcher's input
+    /// list. `None` means "input is fully provided up front".
+    pub input_rx: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl Default for InteractiveOptions {
@@ -501,6 +505,7 @@ impl Default for InteractiveOptions {
             preview_cmd: None,
             preview_window: PreviewWindow::default(),
             history: Vec::new(),
+            input_rx: None,
         }
     }
 }
@@ -596,14 +601,30 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.preview_cmd = opts.preview_cmd;
     state.preview_window = opts.preview_window;
     state.history = opts.history;
+    let input_rx = opts.input_rx;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
 
     let outcome = loop {
+        // Drain any newly-arrived input from the streaming reader
+        // before rendering so the user sees items as they appear.
+        if let Some(rx) = input_rx.as_ref() {
+            let mut grew = false;
+            while let Ok(line) = rx.try_recv() {
+                state.inputs.push(line);
+                grew = true;
+            }
+            if grew {
+                state.refresh_hits();
+            }
+        }
         render(&mut tty, &mut state, top)?;
         tty.flush()?;
-        if !event::poll(Duration::from_millis(500))? {
+        // Poll briefly so we re-render to show streamed-in items
+        // even when the user isn't typing.
+        let poll_ms = if input_rx.is_some() { 50 } else { 500 };
+        if !event::poll(Duration::from_millis(poll_ms))? {
             continue;
         }
         match event::read()? {

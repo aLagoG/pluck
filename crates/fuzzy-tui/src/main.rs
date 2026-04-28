@@ -677,6 +677,162 @@ fn split_records(stdout: &[u8], null_delim: bool) -> Vec<String> {
     lines
 }
 
+/// Spawn a background thread that reads input incrementally and
+/// pushes each line on the returned channel. The TUI drains the
+/// channel each tick so items appear as they arrive (matches fzf's
+/// streaming behaviour for `find . | fzf` over big trees).
+fn spawn_streaming_reader(cli: &Cli) -> std::sync::mpsc::Receiver<String> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel::<String>();
+    // Snapshot the bits we need so the closure is 'static.
+    let cmd = cli.cmd.clone();
+    let read0 = cli.read0;
+    let walker_root = cli.walker_root.clone();
+    let walker_spec = cli.walker.clone();
+
+    std::thread::spawn(move || {
+        let stdin_is_tty = io::stdin().is_terminal();
+        if stdin_is_tty {
+            if let Some(cmd) = cmd {
+                stream_command(&cmd, read0, &tx);
+            } else if let Ok(opts) = parse_walker_flags(&walker_spec) {
+                stream_walker(std::path::Path::new(&walker_root), &opts, &tx);
+            }
+        } else {
+            stream_stdin(read0, &tx);
+        }
+    });
+    rx
+}
+
+fn stream_stdin(null_delim: bool, tx: &std::sync::mpsc::Sender<String>) {
+    use std::io::BufRead;
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    if !null_delim {
+        for line in reader.lines() {
+            let Ok(line) = line else { return };
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+        return;
+    }
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = match reader.read_until(b'\0', &mut buf) {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        if n == 0 {
+            return;
+        }
+        if buf.last() == Some(&b'\0') {
+            buf.pop();
+        }
+        let Ok(s) = String::from_utf8(std::mem::take(&mut buf)) else { return };
+        if tx.send(s).is_err() {
+            return;
+        }
+    }
+}
+
+fn stream_command(cmd: &str, null_delim: bool, tx: &std::sync::mpsc::Sender<String>) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    else {
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else { return };
+    let mut reader = BufReader::new(stdout);
+    if !null_delim {
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    } else {
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = match reader.read_until(b'\0', &mut buf) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n == 0 {
+                break;
+            }
+            if buf.last() == Some(&b'\0') {
+                buf.pop();
+            }
+            let Ok(s) = String::from_utf8(std::mem::take(&mut buf)) else { break };
+            if tx.send(s).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = child.wait();
+}
+
+fn stream_walker(
+    root: &std::path::Path,
+    opts: &WalkerOpts,
+    tx: &std::sync::mpsc::Sender<String>,
+) {
+    walk_stream_inner(root, opts, tx);
+}
+
+fn walk_stream_inner(
+    dir: &std::path::Path,
+    opts: &WalkerOpts,
+    tx: &std::sync::mpsc::Sender<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !opts.hidden && name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = if opts.follow {
+            std::fs::metadata(&path)
+        } else {
+            entry.metadata()
+        };
+        let Ok(meta) = meta else { continue };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            if opts.dir && tx.send(path.to_string_lossy().into_owned()).is_err() {
+                return;
+            }
+            walk_stream_inner(&path, opts, tx);
+        } else if ft.is_file() {
+            if opts.file && tx.send(path.to_string_lossy().into_owned()).is_err() {
+                return;
+            }
+        } else if ft.is_symlink() && opts.follow {
+            if let Ok(target_meta) = std::fs::metadata(&path) {
+                if target_meta.is_dir() && opts.dir {
+                    let _ = tx.send(path.to_string_lossy().into_owned());
+                    walk_stream_inner(&path, opts, tx);
+                } else if target_meta.is_file() && opts.file {
+                    let _ = tx.send(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+}
+
 /// Spawn `sh -c CMD`, capture its stdout, split by `\n` (or `\0` when
 /// `null_delim` is set). Stderr is inherited so users see the
 /// command's diagnostics.
@@ -951,16 +1107,27 @@ fn run_interactive(cli: &Cli) -> ExitCode {
         nth,
     };
 
-    let mut inputs = match read_input_lines(cli) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("fuzzy-tui: failed to read input: {e}");
-            return ExitCode::from(2);
+    // For --select-1 / --exit-0 / --sync / --tac we need the full
+    // input before we can decide / reverse. Otherwise stream.
+    let must_slurp = cli.select_1 || cli.exit_0 || cli.sync || cli.tac;
+    let (initial_inputs, input_rx) = if must_slurp {
+        let mut v = match read_input_lines(cli) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fuzzy-tui: failed to read input: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        if cli.tac {
+            v.reverse();
         }
+        (v, None)
+    } else {
+        // Stream: kick off a reader thread, hand the receiver to TUI.
+        let rx = spawn_streaming_reader(cli);
+        (Vec::new(), Some(rx))
     };
-    if cli.tac {
-        inputs.reverse();
-    }
+    let inputs = initial_inputs;
     let separator: u8 = if cli.print0 { b'\0' } else { b'\n' };
     let initial_query = cli.query.clone().unwrap_or_default();
 
@@ -1079,6 +1246,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
                 }
             },
             history,
+            input_rx,
         },
     );
     // After the TUI exits, append the final query to the history
