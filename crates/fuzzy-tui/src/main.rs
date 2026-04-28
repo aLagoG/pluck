@@ -185,6 +185,29 @@ struct Cli {
     /// `--border` is set).
     #[arg(long)]
     border_label: Option<String>,
+
+    /// Number of blank rows between items in the list (default 0).
+    #[arg(long, default_value_t = 0)]
+    gap: u16,
+
+    /// Truncation marker shown when a line is too wide for the pane.
+    /// Default `..`.
+    #[arg(long, default_value = "..")]
+    ellipsis: String,
+
+    /// Highlight the entire cursor row with reverse video, not just
+    /// the matched chars.
+    #[arg(long)]
+    highlight_line: bool,
+
+    /// Drop bold attribute everywhere in the TUI.
+    #[arg(long)]
+    no_bold: bool,
+
+    /// Use ASCII glyphs (`>`, `*`) instead of any Unicode pointer /
+    /// marker characters.
+    #[arg(long)]
+    no_unicode: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -667,6 +690,11 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             padding,
             border: cli.border.into(),
             border_label: cli.border_label.clone().unwrap_or_default(),
+            gap: cli.gap,
+            ellipsis: cli.ellipsis.clone(),
+            highlight_line: cli.highlight_line,
+            no_bold: cli.no_bold,
+            no_unicode: cli.no_unicode,
         },
     );
     match outcome {

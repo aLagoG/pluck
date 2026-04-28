@@ -183,6 +183,14 @@ mod tests {
         assert!(matches!(t.info, Color::AnsiValue(42)));
         assert!(matches!(t.hl, Color::Red)); // unchanged from DARK
     }
+
+    #[test]
+    fn truncate_drops_with_ellipsis() {
+        assert_eq!(truncate_to_width("hello world", 11, ".."), "hello world");
+        assert_eq!(truncate_to_width("hello world", 7, ".."), "hello..");
+        // wide chars: "字" is 2 cols, "字字字" = 6 cols
+        assert_eq!(truncate_to_width("字字字abc", 7, ".."), "字字..");
+    }
 }
 
 fn parse_color(name: &str) -> Option<Color> {
@@ -249,6 +257,16 @@ pub struct InteractiveOptions {
     pub border: BorderStyle,
     /// Optional label rendered on the top border.
     pub border_label: String,
+    /// Blank rows between items in the list.
+    pub gap: u16,
+    /// String shown at the end of a truncated line (default `..`).
+    pub ellipsis: String,
+    /// If true, reverse-highlight the whole cursor row (not just hits).
+    pub highlight_line: bool,
+    /// Suppress the bold attr on highlighted hits.
+    pub no_bold: bool,
+    /// Use ASCII pointer/marker glyphs only.
+    pub no_unicode: bool,
 }
 
 impl Default for InteractiveOptions {
@@ -272,6 +290,11 @@ impl Default for InteractiveOptions {
             padding: Insets::default(),
             border: BorderStyle::None,
             border_label: String::new(),
+            gap: 0,
+            ellipsis: "..".to_string(),
+            highlight_line: false,
+            no_bold: false,
+            no_unicode: false,
         }
     }
 }
@@ -345,6 +368,11 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.padding = opts.padding;
     state.border = opts.border;
     state.border_label = opts.border_label;
+    state.gap = opts.gap;
+    state.ellipsis = opts.ellipsis;
+    state.highlight_line = opts.highlight_line;
+    state.no_bold = opts.no_bold;
+    state.no_unicode = opts.no_unicode;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -444,6 +472,16 @@ struct State {
     border: BorderStyle,
     /// Optional top-border label.
     border_label: String,
+    /// Blank rows between items.
+    gap: u16,
+    /// Truncation marker.
+    ellipsis: String,
+    /// Reverse-highlight the entire cursor row.
+    highlight_line: bool,
+    /// Suppress bold on hit highlight.
+    no_bold: bool,
+    /// ASCII-only pointer/marker glyphs.
+    no_unicode: bool,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
 }
@@ -490,6 +528,11 @@ impl State {
             padding: Insets::default(),
             border: BorderStyle::None,
             border_label: String::new(),
+            gap: 0,
+            ellipsis: "..".to_string(),
+            highlight_line: false,
+            no_bold: false,
+            no_unicode: false,
             cursor_pos: 0,
         };
         s.refresh_hits();
@@ -834,10 +877,25 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     let header_rows = state.header_lines.len();
     let status_visible = matches!(state.info, InfoMode::Default);
     let status_rows = if status_visible { 1 } else { 0 };
-    let list_rows = (geom.inner_height as usize)
+    // Each item occupies (1 + gap) rows; the trailing gap of the last
+    // visible item doesn't count.
+    let row_stride = 1usize + state.gap as usize;
+    let raw_list_rows = (geom.inner_height as usize)
         .saturating_sub(1) // prompt
         .saturating_sub(status_rows)
         .saturating_sub(header_rows);
+    // Number of *items* that fit, accounting for gap between them.
+    let list_items_capacity = if row_stride == 0 {
+        raw_list_rows
+    } else {
+        (raw_list_rows + state.gap as usize) / row_stride
+    };
+    // Number of rows actually consumed by those items (no trailing gap).
+    let list_rows = if list_items_capacity == 0 {
+        0
+    } else {
+        list_items_capacity * row_stride - state.gap as usize
+    };
 
     // Slot row indices *within the inner area* (0..geom.inner_height).
     let (list_start, status_row, prompt_row, header_start) = if state.reverse {
@@ -863,63 +921,89 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     let row_at = |inner_row: u16| geom.inner_top + inner_row;
     let inner_left = geom.inner_left;
 
-    let first = if state.cursor >= list_rows {
-        state.cursor + 1 - list_rows
+    let first = if state.cursor >= list_items_capacity {
+        state.cursor + 1 - list_items_capacity
     } else {
         0
     };
 
-    // List rows.
-    for row in 0..list_rows {
-        clear_row(out, inner_left, row_at(list_start + row as u16), geom.inner_width)?;
-        let item_idx = first + row;
-        if let Some(hit) = state.hits.get(item_idx) {
-            let cursor_here = item_idx == state.cursor;
-            let marked = state.is_marked(hit.line_idx);
-            // Pointer + marker glyphs, themed.
-            if cursor_here {
-                out.queue(SetForegroundColor(state.theme.pointer))?;
-                out.queue(Print('>'))?;
-                out.queue(ResetColor)?;
-            } else {
-                out.queue(Print(' '))?;
-            }
-            out.queue(Print(' '))?;
-            if marked {
-                out.queue(SetForegroundColor(state.theme.marker))?;
-                out.queue(Print('*'))?;
-                out.queue(ResetColor)?;
-            } else {
-                out.queue(Print(' '))?;
-            }
-            out.queue(Print(' '))?;
-            if cursor_here {
+    // Pointer + marker glyphs respect --no-unicode (they're already
+    // ASCII for now, but reserved for future Unicode markers).
+    let pointer_glyph = if state.no_unicode { '>' } else { '>' };
+    let marker_glyph = if state.no_unicode { '*' } else { '*' };
+
+    // List items, with `gap` blank rows between each pair.
+    for slot in 0..list_items_capacity {
+        let inner_row = list_start + (slot * row_stride) as u16;
+        clear_row(out, inner_left, row_at(inner_row), geom.inner_width)?;
+        let item_idx = first + slot;
+        let Some(hit) = state.hits.get(item_idx) else { continue };
+        let cursor_here = item_idx == state.cursor;
+        let marked = state.is_marked(hit.line_idx);
+
+        // --highlight-line reverses the entire row (under the glyphs
+        // and the line text); the per-rune highlight still wins on
+        // matched chars because we change foreground inside the reverse.
+        if cursor_here && state.highlight_line {
+            out.queue(SetAttribute(Attribute::Reverse))?;
+        }
+
+        if cursor_here {
+            out.queue(SetForegroundColor(state.theme.pointer))?;
+            out.queue(Print(pointer_glyph))?;
+            out.queue(ResetColor)?;
+            // Re-arm reverse after ResetColor cleared it.
+            if state.highlight_line {
                 out.queue(SetAttribute(Attribute::Reverse))?;
             }
-            // --with-nth changes only what's *shown*; positions
-            // returned by the matcher refer to the original line and
-            // wouldn't line up with the projection, so we skip the
-            // highlight in that case.
-            let projected = !state.displays.is_empty();
-            let line = if projected {
-                &state.displays[hit.line_idx]
-            } else {
-                &state.inputs[hit.line_idx]
-            };
-            let decs = if projected {
-                None
-            } else {
-                state.decorations.get(hit.line_idx).map(|v| v.as_slice())
-            };
-            let positions = if projected { None } else { hit.positions.as_deref() };
-            write_with_positions(out, line, positions, state.theme.hl, decs)?;
-            if cursor_here {
-                out.queue(SetAttribute(Attribute::Reset))?;
-                // Emit a final SGR-reset so the user's input ANSI doesn't
-                // bleed past our row.
-                if decs.is_some() {
-                    out.queue(Print("\x1b[0m"))?;
-                }
+        } else {
+            out.queue(Print(' '))?;
+        }
+        out.queue(Print(' '))?;
+        if marked {
+            out.queue(SetForegroundColor(state.theme.marker))?;
+            out.queue(Print(marker_glyph))?;
+            out.queue(ResetColor)?;
+            if cursor_here && state.highlight_line {
+                out.queue(SetAttribute(Attribute::Reverse))?;
+            }
+        } else {
+            out.queue(Print(' '))?;
+        }
+        out.queue(Print(' '))?;
+        // Without --highlight-line we still reverse just the line text
+        // for the cursor row (legacy behaviour).
+        if cursor_here && !state.highlight_line {
+            out.queue(SetAttribute(Attribute::Reverse))?;
+        }
+        let projected = !state.displays.is_empty();
+        let line = if projected {
+            &state.displays[hit.line_idx]
+        } else {
+            &state.inputs[hit.line_idx]
+        };
+        let decs = if projected {
+            None
+        } else {
+            state.decorations.get(hit.line_idx).map(|v| v.as_slice())
+        };
+        let positions = if projected { None } else { hit.positions.as_deref() };
+        // Truncate the line to fit. Available width = inner_width
+        // minus the 4 columns we already used for "> * ".
+        let visible_cols = (geom.inner_width as usize).saturating_sub(4);
+        let line_to_render = truncate_to_width(line, visible_cols, &state.ellipsis);
+        write_with_positions(
+            out,
+            &line_to_render,
+            positions,
+            state.theme.hl,
+            decs,
+            state.no_bold,
+        )?;
+        if cursor_here || state.highlight_line {
+            out.queue(SetAttribute(Attribute::Reset))?;
+            if decs.is_some() {
+                out.queue(Print("\x1b[0m"))?;
             }
         }
     }
@@ -971,15 +1055,43 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     Ok(())
 }
 
+/// Truncate `s` so its display width is at most `cols`, appending
+/// `ellipsis` if anything was dropped.
+fn truncate_to_width(s: &str, cols: usize, ellipsis: &str) -> String {
+    let total = display_width(s);
+    if total <= cols {
+        return s.to_string();
+    }
+    let ellipsis_w = display_width(ellipsis);
+    if cols <= ellipsis_w {
+        return ellipsis[..ellipsis.len().min(cols)].to_string();
+    }
+    let target = cols - ellipsis_w;
+    let mut acc = 0usize;
+    let mut out = String::new();
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if acc + w > target {
+            break;
+        }
+        acc += w;
+        out.push(c);
+    }
+    out.push_str(ellipsis);
+    out
+}
+
 /// Emit `line`, highlighting the rune indices in `positions` with the
 /// theme's `hl` color and (when present) interleaving the input's own
-/// SGR `decorations` between visible runes.
+/// SGR `decorations` between visible runes. `no_bold` drops the bold
+/// attribute when applying highlight.
 fn write_with_positions<W: Write>(
     out: &mut W,
     line: &str,
     positions: Option<&[usize]>,
     hl_color: Color,
     decorations: Option<&[(usize, String)]>,
+    no_bold: bool,
 ) -> io::Result<()> {
     // Quick path: no positions, no decorations — just dump the string.
     if positions.is_none() && decorations.map_or(true, |d| d.is_empty()) {
@@ -1008,10 +1120,14 @@ fn write_with_positions<W: Write>(
         let want = sorted.get(next_pos).copied() == Some(idx);
         if want && !highlighting {
             out.queue(SetForegroundColor(hl_color))?;
-            out.queue(SetAttribute(Attribute::Bold))?;
+            if !no_bold {
+                out.queue(SetAttribute(Attribute::Bold))?;
+            }
             highlighting = true;
         } else if !want && highlighting {
-            out.queue(SetAttribute(Attribute::NormalIntensity))?;
+            if !no_bold {
+                out.queue(SetAttribute(Attribute::NormalIntensity))?;
+            }
             out.queue(ResetColor)?;
             highlighting = false;
         }
@@ -1027,7 +1143,9 @@ fn write_with_positions<W: Write>(
         next_dec += 1;
     }
     if highlighting {
-        out.queue(SetAttribute(Attribute::NormalIntensity))?;
+        if !no_bold {
+            out.queue(SetAttribute(Attribute::NormalIntensity))?;
+        }
         out.queue(ResetColor)?;
     }
     Ok(())
