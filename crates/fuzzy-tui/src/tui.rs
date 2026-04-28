@@ -17,7 +17,7 @@
 //! make room, and clear those rows on exit. This keeps the user's
 //! prior shell output visible.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::time::Duration;
 
 use crossterm::{
@@ -45,9 +45,11 @@ pub struct InteractiveOptions {
 #[derive(Debug)]
 pub enum Outcome {
     /// User accepted a selection — print it on stdout and exit 0.
-    Selected(String),
+    /// `lines` carries every accepted line (length 1 for single-select,
+    /// 0..N for multi-select), and `query` is the final query buffer.
+    Selected { lines: Vec<String>, query: String },
     /// User cancelled (Esc / Ctrl-C / Ctrl-D / Ctrl-Q).
-    Cancelled,
+    Cancelled { query: String },
 }
 
 /// Drive an interactive fuzzy session against the given inputs.
@@ -62,7 +64,9 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
 
     let tiebreaks = default_tiebreaks_for_scheme(opts.scheme);
     let mut state = State::new(inputs, opts.matcher_opts, tiebreaks);
-    state.set_query(opts.initial_query);
+    if !opts.initial_query.is_empty() {
+        state.set_query(opts.initial_query);
+    }
 
     let outcome = loop {
         render(&mut tty, &state, top)?;
@@ -78,9 +82,22 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                 match handle_key(&mut state, key) {
                     Action::Continue => {}
                     Action::Accept => {
-                        break Outcome::Selected(state.selected_line().to_string());
+                        let line = state.selected_line().to_string();
+                        let lines = if line.is_empty() && state.hits.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![line]
+                        };
+                        break Outcome::Selected {
+                            lines,
+                            query: state.query.clone(),
+                        };
                     }
-                    Action::Cancel => break Outcome::Cancelled,
+                    Action::Cancel => {
+                        break Outcome::Cancelled {
+                            query: state.query.clone(),
+                        };
+                    }
                 }
             }
             Event::Resize(_, _) => {
@@ -340,13 +357,34 @@ fn cleanup<W: Write>(out: &mut W, top: u16) -> io::Result<()> {
 }
 
 /// Read all of stdin into a list. Used when the user pipes input in.
-pub fn read_stdin() -> io::Result<Vec<String>> {
+/// `read0 = true` switches to NUL-delimited records.
+pub fn read_stdin_records(read0: bool) -> io::Result<Vec<String>> {
     let stdin = io::stdin();
-    let mut lines = Vec::new();
-    for line in stdin.lock().lines() {
-        lines.push(line?);
+    let mut reader = stdin.lock();
+    if !read0 {
+        let mut lines = Vec::new();
+        for line in reader.by_ref().lines() {
+            lines.push(line?);
+        }
+        return Ok(lines);
     }
-    Ok(lines)
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\0', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.last() == Some(&b'\0') {
+            buf.pop();
+        }
+        out.push(
+            String::from_utf8(std::mem::take(&mut buf))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        );
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

@@ -82,6 +82,22 @@ struct Cli {
     /// Write NUL-delimited output lines instead of newline-delimited.
     #[arg(long, alias = "print-null")]
     print0: bool,
+
+    /// Initial query in interactive mode (the user can edit it).
+    #[arg(short = 'q', long)]
+    query: Option<String>,
+
+    /// In interactive mode, auto-accept if exactly one item matches.
+    #[arg(short = '1', long = "select-1")]
+    select_1: bool,
+
+    /// In interactive mode, exit with no output if no items match.
+    #[arg(short = '0', long = "exit-0")]
+    exit_0: bool,
+
+    /// Print the final query before the selected item(s).
+    #[arg(long)]
+    print_query: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -264,7 +280,11 @@ fn main() -> ExitCode {
         let _ = out.write_all(&[separator]);
     }
 
-    ExitCode::SUCCESS
+    if hits.is_empty() {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn read_all_lines<R: BufRead>(reader: R) -> io::Result<Vec<String>> {
@@ -310,35 +330,82 @@ fn run_interactive(cli: &Cli) -> ExitCode {
         scheme: cli.scheme.into(),
     };
 
-    let inputs = match tui::read_stdin() {
+    let inputs = match tui::read_stdin_records(cli.read0) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("fuzzy-tui: failed to read stdin: {e}");
             return ExitCode::from(2);
         }
     };
+    let separator: u8 = if cli.print0 { b'\0' } else { b'\n' };
+    let initial_query = cli.query.clone().unwrap_or_default();
+
+    // --select-1 / --exit-0 short-circuit before launching the TUI.
+    if cli.select_1 || cli.exit_0 {
+        let probe = Matcher::new(&initial_query, opts);
+        let hits = probe.scan_par(&inputs);
+        if cli.exit_0 && hits.is_empty() {
+            return ExitCode::SUCCESS;
+        }
+        if cli.select_1 && hits.len() == 1 {
+            return print_selection(
+                &[inputs[hits[0].0].clone()],
+                &initial_query,
+                cli.print_query,
+                separator,
+            );
+        }
+    }
 
     let outcome = tui::run(
         inputs,
         tui::InteractiveOptions {
             matcher_opts: opts,
-            initial_query: String::new(),
+            initial_query,
             scheme: cli.scheme.into(),
         },
     );
     match outcome {
-        Ok(tui::Outcome::Selected(line)) => {
-            let stdout = io::stdout();
-            let mut out = stdout.lock();
-            let _ = out.write_all(line.as_bytes());
-            let _ = out.write_all(b"\n");
-            ExitCode::SUCCESS
+        Ok(tui::Outcome::Selected { lines, query }) => {
+            print_selection(&lines, &query, cli.print_query, separator)
         }
-        Ok(tui::Outcome::Cancelled) => ExitCode::from(130),
+        Ok(tui::Outcome::Cancelled { query }) => {
+            // Honour --print-query even on cancel, matching fzf.
+            if cli.print_query {
+                let stdout = io::stdout();
+                let mut out = stdout.lock();
+                let _ = out.write_all(query.as_bytes());
+                let _ = out.write_all(&[separator]);
+            }
+            ExitCode::from(130)
+        }
         Err(e) => {
             eprintln!("fuzzy-tui: tui error: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn print_selection(
+    lines: &[String],
+    query: &str,
+    print_query: bool,
+    separator: u8,
+) -> ExitCode {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if print_query {
+        let _ = out.write_all(query.as_bytes());
+        let _ = out.write_all(&[separator]);
+    }
+    for line in lines {
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.write_all(&[separator]);
+    }
+    if lines.is_empty() && !print_query {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
