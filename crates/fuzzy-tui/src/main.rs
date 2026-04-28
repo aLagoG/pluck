@@ -290,6 +290,17 @@ struct Cli {
     /// Cap the on-disk history at this many entries (default 1000).
     #[arg(long, default_value_t = 1000)]
     history_size: usize,
+
+    /// What the built-in walker emits: comma-separated subset of
+    /// `file`, `dir`, `hidden`, `follow`. Default `file,hidden,follow`
+    /// (matches fzf). Only consulted when stdin is a tty *and* no
+    /// `--cmd` is set.
+    #[arg(long, default_value = "file,hidden,follow")]
+    walker: String,
+
+    /// Root directory for the built-in walker (default current dir).
+    #[arg(long, default_value = ".")]
+    walker_root: String,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -554,20 +565,101 @@ fn main() -> ExitCode {
     }
 }
 
-/// Build the input list according to the CLI: prefer `--cmd` when
-/// stdin is a tty, otherwise read stdin (newline- or NUL-delimited).
+/// Build the input list according to the CLI:
+///
+/// - stdin is a tty + `--cmd`/`FUZZY_TUI_DEFAULT_COMMAND` set → spawn
+///   the shell command and use its stdout.
+/// - stdin is a tty + no command → walk the filesystem (`--walker`).
+/// - otherwise → read stdin (newline- or NUL-delimited).
 fn read_input_lines(cli: &Cli) -> io::Result<Vec<String>> {
     let stdin_is_tty = io::stdin().is_terminal();
     if stdin_is_tty {
         if let Some(cmd) = cli.cmd.as_deref() {
             return read_command_lines(cmd, cli.read0);
         }
+        let opts = parse_walker_flags(&cli.walker)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        return walk_files(std::path::Path::new(&cli.walker_root), &opts);
     }
     let stdin = io::stdin();
     if cli.read0 {
         read_all_records(stdin.lock(), b'\0')
     } else {
         read_all_lines(stdin.lock())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WalkerOpts {
+    file: bool,
+    dir: bool,
+    hidden: bool,
+    follow: bool,
+}
+
+fn parse_walker_flags(spec: &str) -> Result<WalkerOpts, String> {
+    let mut o = WalkerOpts::default();
+    for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match tok {
+            "file" => o.file = true,
+            "dir" => o.dir = true,
+            "hidden" => o.hidden = true,
+            "follow" => o.follow = true,
+            other => return Err(format!("unknown --walker flag {other:?}")),
+        }
+    }
+    if !o.file && !o.dir {
+        return Err("--walker must include at least one of `file` or `dir`".into());
+    }
+    Ok(o)
+}
+
+/// Recursively walk `root` and emit matching entries as relative paths.
+/// Errors on individual entries are swallowed (treated as
+/// "skip this") so a single permission-denied subdir doesn't kill the
+/// whole walk — same way fzf behaves.
+fn walk_files(root: &std::path::Path, opts: &WalkerOpts) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    walk_inner(root, opts, &mut out);
+    Ok(out)
+}
+
+fn walk_inner(dir: &std::path::Path, opts: &WalkerOpts, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !opts.hidden && name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = if opts.follow {
+            std::fs::metadata(&path)
+        } else {
+            entry.metadata()
+        };
+        let Ok(meta) = meta else { continue };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            if opts.dir {
+                out.push(path.to_string_lossy().into_owned());
+            }
+            walk_inner(&path, opts, out);
+        } else if ft.is_file() {
+            if opts.file {
+                out.push(path.to_string_lossy().into_owned());
+            }
+        } else if ft.is_symlink() && opts.follow {
+            // Resolve the target and treat accordingly.
+            if let Ok(target_meta) = std::fs::metadata(&path) {
+                if target_meta.is_dir() && opts.dir {
+                    out.push(path.to_string_lossy().into_owned());
+                    walk_inner(&path, opts, out);
+                } else if target_meta.is_file() && opts.file {
+                    out.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
     }
 }
 
@@ -800,6 +892,27 @@ mod cli_tests {
     fn read_command_lines_runs_shell() {
         let v = read_command_lines("printf 'a\\nb\\nc\\n'", false).unwrap();
         assert_eq!(v, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn parse_walker_flags_basic() {
+        let o = super::parse_walker_flags("file,hidden,follow").unwrap();
+        assert!(o.file && o.hidden && o.follow);
+        assert!(!o.dir);
+        assert!(super::parse_walker_flags("dir").unwrap().dir);
+        assert!(super::parse_walker_flags("").is_err()); // no file/dir
+        assert!(super::parse_walker_flags("hidden").is_err());
+        assert!(super::parse_walker_flags("nonsense").is_err());
+    }
+
+    #[test]
+    fn walk_files_finds_entries() {
+        // Walk our own crate dir; should find at least Cargo.toml.
+        let opts = super::WalkerOpts {
+            file: true, dir: false, hidden: false, follow: true,
+        };
+        let v = super::walk_files(std::path::Path::new("."), &opts).unwrap();
+        assert!(v.iter().any(|p| p.ends_with("Cargo.toml")), "got {v:?}");
     }
 
     #[test]
