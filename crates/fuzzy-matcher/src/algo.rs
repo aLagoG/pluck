@@ -111,12 +111,25 @@ fn is_ascii(runes: &[char]) -> bool {
     runes.iter().all(|&r| (r as u32) < 128)
 }
 
+/// True when `ascii_fuzzy_index` would do real work. When `false`,
+/// the function would return `(Some(0), input.len())` immediately,
+/// so callers can skip the dispatch entirely.
+#[inline]
+fn fast_path_applicable(input: &Chars) -> bool {
+    input.is_bytes()
+}
+
 /// Quick ASCII-only feasibility check + bounds tightening.
 ///
 /// Returns `(min_idx, max_idx)` such that any successful match must
-/// lie within `input[min_idx..max_idx]`. `(-1, -1)` means there's no
-/// chance of a match. `(0, len)` means we couldn't tighten anything
-/// (e.g. the input contains non-ASCII).
+/// lie within `input[min_idx..max_idx]`. `(None, _)` means there's no
+/// chance of a match. `(Some(0), len)` means we couldn't tighten
+/// anything (e.g. the input contains non-ASCII).
+///
+/// Callers should consult [`Chars::is_bytes`] before invoking this —
+/// when the input is rune-stored the function is a guaranteed no-op
+/// that returns `(Some(0), input.len())`. The tiny perf win for
+/// non-ASCII inputs is the point of [`fast_path_applicable`].
 fn ascii_fuzzy_index(
     input: &Chars,
     pattern: &[char],
@@ -560,9 +573,13 @@ pub fn fuzzy_match_v1(
     if pattern.is_empty() {
         return (MatchResult { start: 0, end: 0, score: 0 }, None);
     }
-    let (min_opt, _) = ascii_fuzzy_index(text, pattern, case_sensitive);
-    if min_opt.is_none() {
-        return (MatchResult::NONE, None);
+    // Skip the ASCII fast-path entirely when input is rune-stored —
+    // the function would return `(Some(0), len)` immediately.
+    if fast_path_applicable(text) {
+        let (min_opt, _) = ascii_fuzzy_index(text, pattern, case_sensitive);
+        if min_opt.is_none() {
+            return (MatchResult::NONE, None);
+        }
     }
 
     let mut pidx = 0usize;
@@ -712,9 +729,11 @@ fn exact_match_inner(
     if len_runes < len_pattern {
         return (MatchResult::NONE, None);
     }
-    let (min_opt, _) = ascii_fuzzy_index(text, pattern, case_sensitive);
-    if min_opt.is_none() {
-        return (MatchResult::NONE, None);
+    if fast_path_applicable(text) {
+        let (min_opt, _) = ascii_fuzzy_index(text, pattern, case_sensitive);
+        if min_opt.is_none() {
+            return (MatchResult::NONE, None);
+        }
     }
 
     let mut pidx = 0usize;
