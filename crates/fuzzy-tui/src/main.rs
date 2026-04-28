@@ -160,6 +160,12 @@ struct Cli {
     /// rather than the whole line.
     #[arg(short = 'n', long)]
     nth: Option<String>,
+
+    /// Transform what's *shown* in the TUI list using the same range
+    /// syntax as `--nth`. Doesn't affect matching or accepted output —
+    /// purely a display projection. Honoured by interactive mode only.
+    #[arg(long)]
+    with_nth: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -552,6 +558,19 @@ fn run_interactive(cli: &Cli) -> ExitCode {
         }
     }
 
+    // --with-nth uses the same delimiter as --nth.
+    let with_nth: Vec<Range> = match cli.with_nth.as_deref() {
+        Some(s) => match parse_ranges(s) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fuzzy-tui: --with-nth: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => Vec::new(),
+    };
+    let with_nth_delim = opts.delimiter.clone();
+
     let outcome = tui::run(
         inputs,
         tui::InteractiveOptions {
@@ -571,6 +590,8 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             theme: parse_theme(cli.color.as_deref()),
             ansi: cli.ansi,
             info: if cli.no_info { tui::InfoMode::Hidden } else { cli.info.into() },
+            with_nth,
+            with_nth_delim,
         },
     );
     match outcome {

@@ -31,8 +31,8 @@ use crossterm::{
 };
 
 use fuzzy_matcher::{
-    default_tiebreaks_for_scheme, sort_key, ChunkCache, Matcher, MatcherOptions, PatternMatch,
-    Scheme, Tiebreak,
+    default_tiebreaks_for_scheme, select_fields, sort_key, tokenize, ChunkCache, Delimiter,
+    Matcher, MatcherOptions, PatternMatch, Range, Scheme, Tiebreak,
 };
 
 const DEFAULT_HEIGHT: u16 = 20;
@@ -193,6 +193,12 @@ pub struct InteractiveOptions {
     pub ansi: bool,
     /// Status line placement.
     pub info: InfoMode,
+    /// Field projection for *display only* (`--with-nth`). Empty means
+    /// show inputs verbatim.
+    pub with_nth: Vec<Range>,
+    /// Delimiter used for `with_nth` tokenization (typically the same
+    /// as the one used for `--nth`).
+    pub with_nth_delim: Delimiter,
 }
 
 impl Default for InteractiveOptions {
@@ -210,6 +216,8 @@ impl Default for InteractiveOptions {
             theme: Theme::DARK,
             ansi: false,
             info: InfoMode::Default,
+            with_nth: Vec::new(),
+            with_nth_delim: Delimiter::default(),
         }
     }
 }
@@ -251,10 +259,27 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
         (inputs, Vec::new(), Vec::new())
     };
 
+    // Build display projections if --with-nth is set. Done once on the
+    // input list (matcher's `inputs`, post-ANSI-strip) since neither
+    // delimiter nor with_nth changes mid-session.
+    let displays: Vec<String> = if opts.with_nth.is_empty() {
+        Vec::new()
+    } else {
+        inputs
+            .iter()
+            .map(|line| {
+                let toks = tokenize(line, &opts.with_nth_delim);
+                let sel = select_fields(&toks, &opts.with_nth);
+                sel.into_iter().map(|t| t.text).collect::<String>()
+            })
+            .collect()
+    };
+
     let tiebreaks = default_tiebreaks_for_scheme(opts.scheme);
     let mut state = State::new(inputs, opts.matcher_opts, tiebreaks);
     state.originals = originals;
     state.decorations = decorations;
+    state.displays = displays;
     state.multi = opts.multi;
     state.prompt = opts.prompt;
     state.header_lines = opts.header_lines;
@@ -314,6 +339,10 @@ struct State {
     originals: Vec<String>,
     /// Per-line decoration runs. Empty when --ansi is off.
     decorations: Vec<Vec<(usize, String)>>,
+    /// Per-line display string when `--with-nth` is set. Empty
+    /// otherwise (then we render `inputs[i]` directly). Built once at
+    /// startup since neither delimiter nor with_nth changes mid-session.
+    displays: Vec<String>,
     matcher: Matcher,
     /// Refinement bitmap cache. One per session — cleared if `inputs`
     /// is ever re-seated (we don't currently support that, but the
@@ -370,6 +399,7 @@ impl State {
             inputs,
             originals: Vec::new(),
             decorations: Vec::new(),
+            displays: Vec::new(),
             matcher,
             cache: ChunkCache::new(),
             tiebreaks,
@@ -766,15 +796,23 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
             if cursor_here {
                 out.queue(SetAttribute(Attribute::Reverse))?;
             }
-            let line = &state.inputs[hit.line_idx];
-            let decs = state.decorations.get(hit.line_idx).map(|v| v.as_slice());
-            write_with_positions(
-                out,
-                line,
-                hit.positions.as_deref(),
-                state.theme.hl,
-                decs,
-            )?;
+            // --with-nth changes only what's *shown*; positions
+            // returned by the matcher refer to the original line and
+            // wouldn't line up with the projection, so we skip the
+            // highlight in that case.
+            let projected = !state.displays.is_empty();
+            let line = if projected {
+                &state.displays[hit.line_idx]
+            } else {
+                &state.inputs[hit.line_idx]
+            };
+            let decs = if projected {
+                None
+            } else {
+                state.decorations.get(hit.line_idx).map(|v| v.as_slice())
+            };
+            let positions = if projected { None } else { hit.positions.as_deref() };
+            write_with_positions(out, line, positions, state.theme.hl, decs)?;
             if cursor_here {
                 out.queue(SetAttribute(Attribute::Reset))?;
                 // Emit a final SGR-reset so the user's input ANSI doesn't
