@@ -2,25 +2,34 @@
 //!
 //! Mirrors `util.Chars` from upstream fzf. The original packs both
 //! `[]byte` (ASCII fast path) and `[]rune` (UTF-8 fallback) into one
-//! struct via an unsafe slice cast. We keep the same observable API but
-//! store the two representations as a small enum so the safety story
-//! is straightforward.
+//! struct via an unsafe slice cast. We keep the same observable API
+//! but store the two representations as a small enum so the safety
+//! story is straightforward.
 //!
 //! The ASCII fast path matters: most lines fzf processes are ASCII,
 //! and the matcher gets to use `memchr` directly on raw bytes instead
 //! of decoding each rune.
+//!
+//! `Chars<'a>` is lifetime-parameterised so the byte storage can
+//! *borrow* from a caller-owned buffer when the input is ASCII —
+//! avoids one allocation per matched line on huge `--filter` runs.
+
+use std::borrow::Cow;
 
 #[derive(Debug, Clone)]
-enum Storage {
-    /// Pure-ASCII input. The matcher can index byte-for-byte.
-    Bytes(Vec<u8>),
+enum Storage<'a> {
+    /// Pure-ASCII input. The matcher can index byte-for-byte. Borrowed
+    /// when constructed from `from_bytes` / `from_str`; owned when
+    /// constructed from `from_bytes_owned`.
+    Bytes(Cow<'a, [u8]>),
     /// Contains non-ASCII; each element is one Unicode scalar.
+    /// Always owned — UTF-8 decoding requires building the rune list.
     Runes(Vec<char>),
 }
 
 #[derive(Debug, Clone)]
-pub struct Chars {
-    storage: Storage,
+pub struct Chars<'a> {
+    storage: Storage<'a>,
     /// Optional caller-attached identifier (mirrors upstream `Index`).
     /// Used by higher layers (item lists) to remember the original
     /// source line; the matcher itself never reads it.
@@ -28,12 +37,14 @@ pub struct Chars {
     trim_length: Option<u16>,
 }
 
-impl Chars {
-    /// Build from raw bytes, choosing the ASCII fast path when possible.
-    pub fn from_bytes(bytes: &[u8]) -> Self {
+impl<'a> Chars<'a> {
+    /// Build from raw bytes, choosing the ASCII fast path when
+    /// possible. Borrows from `bytes` for the lifetime `'a` — no
+    /// allocation when the input is pure ASCII.
+    pub fn from_bytes(bytes: &'a [u8]) -> Self {
         match Self::first_non_ascii(bytes) {
             None => Self {
-                storage: Storage::Bytes(bytes.to_vec()),
+                storage: Storage::Bytes(Cow::Borrowed(bytes)),
                 index: 0,
                 trim_length: None,
             },
@@ -51,8 +62,31 @@ impl Chars {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_str(s: &'a str) -> Self {
         Self::from_bytes(s.as_bytes())
+    }
+}
+
+impl Chars<'static> {
+    /// Build from owned bytes — no borrow, the resulting `Chars` is
+    /// `'static` and self-contained.
+    pub fn from_bytes_owned(bytes: Vec<u8>) -> Self {
+        match Self::first_non_ascii(&bytes) {
+            None => Self {
+                storage: Storage::Bytes(Cow::Owned(bytes)),
+                index: 0,
+                trim_length: None,
+            },
+            Some(boundary) => {
+                let mut runes: Vec<char> = bytes[..boundary].iter().map(|&b| b as char).collect();
+                runes.extend(std::str::from_utf8(&bytes[boundary..]).unwrap_or("").chars());
+                Self {
+                    storage: Storage::Runes(runes),
+                    index: 0,
+                    trim_length: None,
+                }
+            }
+        }
     }
 
     pub fn from_runes(runes: Vec<char>) -> Self {
@@ -62,6 +96,9 @@ impl Chars {
             trim_length: None,
         }
     }
+}
+
+impl<'a> Chars<'a> {
 
     fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
         bytes.iter().position(|b| *b >= 0x80)
