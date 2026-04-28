@@ -793,8 +793,11 @@ struct State {
     preview_cmd: Option<String>,
     /// Preview pane placement + size.
     preview_window: PreviewWindow,
-    /// Cached preview output, with the line_idx it was generated for.
-    preview_cache: Option<(usize, String)>,
+    /// Async preview state. Carries the line_idx the worker is
+    /// running for, a shared output buffer the worker appends to,
+    /// and the child handle so we can kill the prior preview when
+    /// the cursor moves.
+    preview: AsyncPreview,
     /// Persistent query history (oldest first).
     history: Vec<String>,
     /// `Some(i)` while the user is browsing history (i indexes
@@ -874,7 +877,7 @@ impl State {
             expect_keys: Vec::new(),
             preview_cmd: None,
             preview_window: PreviewWindow::default(),
-            preview_cache: None,
+            preview: AsyncPreview::default(),
             history: Vec::new(),
             history_idx: None,
             history_buffer: String::new(),
@@ -1682,33 +1685,100 @@ fn handle_mouse(state: &mut State, m: MouseEvent) -> Option<Action> {
     }
 }
 
-/// Re-run the preview command for the current cursor item if the
-/// cache is stale. Synchronous: blocks the event loop until the child
-/// exits. That's a known limitation for the first cut — fast commands
-/// (head/cat/bat) feel fine; slow commands stall the UI between
-/// keystrokes. Async refresh + cancellation is a follow-up.
+/// Async preview state. The worker thread appends to `buffer` while
+/// the render loop snapshots it; cursor moves kill the `child` and
+/// spawn a new pair.
+#[derive(Default)]
+struct AsyncPreview {
+    /// Which `line_idx` the current child is running for. `None`
+    /// means no preview is in flight (e.g. empty result list).
+    for_idx: Option<usize>,
+    /// Output captured so far. Wrapped in `Arc<Mutex<…>>` so the
+    /// worker thread can append while render reads.
+    buffer: std::sync::Arc<std::sync::Mutex<String>>,
+    /// Child handle so we can `.kill()` it on cursor move. Dropped
+    /// (and the kernel reaps) when superseded.
+    child: Option<std::process::Child>,
+}
+
+/// Re-arm the preview if the cursor has moved to a new line. Kills
+/// the prior child and spawns a fresh one in a worker thread; the
+/// thread streams the child's stdout into `state.preview.buffer` so
+/// the render loop can show partial output as it arrives.
 fn refresh_preview(state: &mut State) {
     let Some(template) = state.preview_cmd.as_deref() else { return };
     if state.hits.is_empty() {
-        state.preview_cache = None;
+        // Tear down any in-flight preview.
+        if let Some(mut child) = state.preview.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        state.preview = AsyncPreview::default();
         return;
     }
     let line_idx = state.hits[state.cursor].line_idx;
-    if matches!(state.preview_cache, Some((idx, _)) if idx == line_idx) {
-        return;
+    if state.preview.for_idx == Some(line_idx) {
+        return; // worker for this idx is already running / done.
     }
-    let item = &state.inputs[line_idx];
-    let cmd = template.replace("{}", &shell_quote(item));
-    let output = std::process::Command::new("sh")
+
+    // Kill the prior worker's child. Reading from a dead pipe will
+    // EOF and the worker thread will exit on its own.
+    if let Some(mut child) = state.preview.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let item = state.inputs[line_idx].clone();
+    let cmd = template.replace("{}", &shell_quote(&item));
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
+    use std::process::{Command, Stdio};
+    let spawn = Command::new("sh")
         .arg("-c")
         .arg(&cmd)
-        .stdin(std::process::Stdio::null())
-        .output();
-    let body = match output {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Err(e) => format!("[preview error: {e}]"),
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let mut child = match spawn {
+        Ok(c) => c,
+        Err(e) => {
+            *buffer.lock().unwrap() = format!("[preview error: {e}]");
+            state.preview = AsyncPreview {
+                for_idx: Some(line_idx),
+                buffer,
+                child: None,
+            };
+            return;
+        }
     };
-    state.preview_cache = Some((line_idx, body));
+
+    if let Some(stdout) = child.stdout.take() {
+        let buffer_w = buffer.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        let mut g = buffer_w.lock().unwrap();
+                        g.push_str(&chunk);
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+    }
+
+    state.preview = AsyncPreview {
+        for_idx: Some(line_idx),
+        buffer,
+        child: Some(child),
+    };
 }
 
 /// POSIX-style single-quote escape, what fzf uses for `{}` substitution.
@@ -1765,13 +1835,10 @@ fn render_preview<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Resu
     }
     out.queue(ResetColor)?;
 
-    // Body. Each visible line is dumped verbatim (including its ANSI)
-    // into the appropriate row, padded to the pane width.
-    let body = state
-        .preview_cache
-        .as_ref()
-        .map(|(_, b)| b.as_str())
-        .unwrap_or("");
+    // Body. Snapshot the worker's buffer (cheap clone of String) and
+    // dump it line-by-line. Workers append while we read; locking
+    // briefly avoids holding the mutex across the render writes.
+    let body = state.preview.buffer.lock().unwrap().clone();
     for (i, line) in body.split('\n').enumerate() {
         if i as u16 >= geom.preview_height {
             break;
