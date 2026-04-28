@@ -39,6 +39,46 @@ use fuzzy_matcher::{
 
 const DEFAULT_HEIGHT: u16 = 20;
 
+/// Whitespace inset on each side of an area. All values in
+/// rows/columns; right/left are columns, top/bottom are rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Insets {
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+    pub left: u16,
+}
+
+/// Border style. `None` means no border drawn at all (zero rows/cols
+/// consumed). Other styles consume one row top + bottom and one col
+/// left + right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderStyle {
+    None,
+    Sharp,
+    Rounded,
+    Bold,
+    Double,
+}
+
+impl BorderStyle {
+    /// `(top_left, top, top_right, vert, bot_left, bot, bot_right)`
+    /// for the box-drawing characters.
+    fn glyphs(self) -> Option<[char; 7]> {
+        match self {
+            BorderStyle::None => None,
+            BorderStyle::Sharp => Some(['┌', '─', '┐', '│', '└', '─', '┘']),
+            BorderStyle::Rounded => Some(['╭', '─', '╮', '│', '╰', '─', '╯']),
+            BorderStyle::Bold => Some(['┏', '━', '┓', '┃', '┗', '━', '┛']),
+            BorderStyle::Double => Some(['╔', '═', '╗', '║', '╚', '═', '╝']),
+        }
+    }
+
+    fn rows(self) -> u16 {
+        if self.glyphs().is_some() { 1 } else { 0 }
+    }
+}
+
 /// How the status line is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoMode {
@@ -201,6 +241,14 @@ pub struct InteractiveOptions {
     /// Delimiter used for `with_nth` tokenization (typically the same
     /// as the one used for `--nth`).
     pub with_nth_delim: Delimiter,
+    /// Whitespace OUTSIDE the border, inside the pane.
+    pub margin: Insets,
+    /// Whitespace INSIDE the border, around the content.
+    pub padding: Insets,
+    /// Border style around the content (default: none).
+    pub border: BorderStyle,
+    /// Optional label rendered on the top border.
+    pub border_label: String,
 }
 
 impl Default for InteractiveOptions {
@@ -220,6 +268,10 @@ impl Default for InteractiveOptions {
             info: InfoMode::Default,
             with_nth: Vec::new(),
             with_nth_delim: Delimiter::default(),
+            margin: Insets::default(),
+            padding: Insets::default(),
+            border: BorderStyle::None,
+            border_label: String::new(),
         }
     }
 }
@@ -289,6 +341,10 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.cycle = opts.cycle;
     state.theme = opts.theme;
     state.info = opts.info;
+    state.margin = opts.margin;
+    state.padding = opts.padding;
+    state.border = opts.border;
+    state.border_label = opts.border_label;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -380,6 +436,14 @@ struct State {
     theme: Theme,
     /// Status line placement.
     info: InfoMode,
+    /// Outside-border whitespace inside the pane.
+    margin: Insets,
+    /// Inside-border whitespace around the content.
+    padding: Insets,
+    /// Border style.
+    border: BorderStyle,
+    /// Optional top-border label.
+    border_label: String,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
 }
@@ -422,6 +486,10 @@ impl State {
             cycle: false,
             theme: Theme::DARK,
             info: InfoMode::Default,
+            margin: Insets::default(),
+            padding: Insets::default(),
+            border: BorderStyle::None,
+            border_label: String::new(),
             cursor_pos: 0,
         };
         s.refresh_hits();
@@ -753,19 +821,25 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     let total = state.inputs.len();
     let matched = state.hits.len();
 
-    // Reserve rows: 1 for prompt, 1 for status if visible, header_lines.len()
-    // for header.
+    let geom = compute_geom(state, top)?;
+
+    // If a border is configured, draw the box first; everything else
+    // renders inside it.
+    if !matches!(state.border, BorderStyle::None) {
+        draw_border(out, state, &geom)?;
+    }
+
+    // Reserve rows inside the inner area: 1 for prompt, 1 for status
+    // if visible, header_lines.len() for header.
     let header_rows = state.header_lines.len();
     let status_visible = matches!(state.info, InfoMode::Default);
     let status_rows = if status_visible { 1 } else { 0 };
-    let list_rows = (state.height as usize)
+    let list_rows = (geom.inner_height as usize)
         .saturating_sub(1) // prompt
         .saturating_sub(status_rows)
         .saturating_sub(header_rows);
 
-    // Slot row indices within the pane (0..state.height). When the
-    // status is hidden we leave its slot at u16::MAX as a sentinel —
-    // render skips the row entirely.
+    // Slot row indices *within the inner area* (0..geom.inner_height).
     let (list_start, status_row, prompt_row, header_start) = if state.reverse {
         let mut row = 0u16;
         let prompt_row = row; row += 1;
@@ -785,6 +859,10 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
         (list_start, status_row, prompt_row, header_start)
     };
 
+    // Helper to translate inner-relative coords into terminal coords.
+    let row_at = |inner_row: u16| geom.inner_top + inner_row;
+    let inner_left = geom.inner_left;
+
     let first = if state.cursor >= list_rows {
         state.cursor + 1 - list_rows
     } else {
@@ -793,8 +871,7 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
 
     // List rows.
     for row in 0..list_rows {
-        out.queue(cursor::MoveTo(0, top + list_start + row as u16))?;
-        out.queue(Clear(ClearType::CurrentLine))?;
+        clear_row(out, inner_left, row_at(list_start + row as u16), geom.inner_width)?;
         let item_idx = first + row;
         if let Some(hit) = state.hits.get(item_idx) {
             let cursor_here = item_idx == state.cursor;
@@ -849,8 +926,7 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
 
     // Header lines.
     for (i, hline) in state.header_lines.iter().enumerate() {
-        out.queue(cursor::MoveTo(0, top + header_start + i as u16))?;
-        out.queue(Clear(ClearType::CurrentLine))?;
+        clear_row(out, inner_left, row_at(header_start + i as u16), geom.inner_width)?;
         out.queue(SetForegroundColor(state.theme.header))?;
         out.queue(Print(hline))?;
         out.queue(ResetColor)?;
@@ -865,16 +941,14 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     };
     let status_text = format!("{}/{}{}", matched, total, mark_suffix);
     if status_row != u16::MAX {
-        out.queue(cursor::MoveTo(0, top + status_row))?;
-        out.queue(Clear(ClearType::CurrentLine))?;
+        clear_row(out, inner_left, row_at(status_row), geom.inner_width)?;
         out.queue(SetForegroundColor(state.theme.info))?;
         out.queue(Print(format!("  {status_text}")))?;
         out.queue(ResetColor)?;
     }
 
     // Prompt.
-    out.queue(cursor::MoveTo(0, top + prompt_row))?;
-    out.queue(Clear(ClearType::CurrentLine))?;
+    clear_row(out, inner_left, row_at(prompt_row), geom.inner_width)?;
     out.queue(SetForegroundColor(state.theme.prompt))?;
     out.queue(Print(&state.prompt))?;
     out.queue(ResetColor)?;
@@ -891,8 +965,8 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     // — emoji, CJK — land the cursor where the user would expect.
     let prompt_cols = display_width(&state.prompt);
     let query_prefix_cols = display_width_prefix(&state.query, state.cursor_pos);
-    let cursor_col = prompt_cols + query_prefix_cols;
-    out.queue(cursor::MoveTo(cursor_col as u16, top + prompt_row))?;
+    let cursor_col = inner_left as usize + prompt_cols + query_prefix_cols;
+    out.queue(cursor::MoveTo(cursor_col as u16, row_at(prompt_row)))?;
     out.queue(cursor::Show)?;
     Ok(())
 }
@@ -964,6 +1038,106 @@ fn write_with_positions<W: Write>(
 fn compute_top(height: u16) -> io::Result<u16> {
     let (_, rows) = terminal::size()?;
     Ok(rows.saturating_sub(height))
+}
+
+/// Resolved layout rectangles for one render pass.
+struct Geom {
+    /// Outer pane (after applying margin) — where the border is drawn.
+    pane_top: u16,
+    pane_left: u16,
+    pane_width: u16,
+    pane_height: u16,
+    /// Inner content area (after border + padding) — where the list,
+    /// header, status, and prompt rows render.
+    inner_top: u16,
+    inner_left: u16,
+    inner_width: u16,
+    inner_height: u16,
+}
+
+fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
+    let (cols, _) = terminal::size()?;
+    let m = state.margin;
+    let pane_top = top.saturating_add(m.top);
+    let pane_left = m.left;
+    let pane_width = cols.saturating_sub(m.left).saturating_sub(m.right);
+    let pane_height = state.height.saturating_sub(m.top).saturating_sub(m.bottom);
+
+    let border_inset = state.border.rows();
+    let p = state.padding;
+    let inner_top = pane_top + border_inset + p.top;
+    let inner_left = pane_left + border_inset + p.left;
+    let inner_width = pane_width
+        .saturating_sub(border_inset * 2)
+        .saturating_sub(p.left)
+        .saturating_sub(p.right);
+    let inner_height = pane_height
+        .saturating_sub(border_inset * 2)
+        .saturating_sub(p.top)
+        .saturating_sub(p.bottom);
+    Ok(Geom {
+        pane_top,
+        pane_left,
+        pane_width,
+        pane_height,
+        inner_top,
+        inner_left,
+        inner_width,
+        inner_height,
+    })
+}
+
+/// Clear `width` columns at `(col, row)` and leave the cursor parked
+/// at `(col, row)`. We can't use `Clear(CurrentLine)` once we have
+/// margins or borders since it would erase content outside the pane.
+fn clear_row<W: Write>(out: &mut W, col: u16, row: u16, width: u16) -> io::Result<()> {
+    out.queue(cursor::MoveTo(col, row))?;
+    out.queue(Print(" ".repeat(width as usize)))?;
+    out.queue(cursor::MoveTo(col, row))?;
+    Ok(())
+}
+
+/// Draw the border box around the pane area.
+fn draw_border<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Result<()> {
+    let Some([tl, t, tr, v, bl, b, br]) = state.border.glyphs() else {
+        return Ok(());
+    };
+    let right = geom.pane_left + geom.pane_width.saturating_sub(1);
+    let bottom = geom.pane_top + geom.pane_height.saturating_sub(1);
+
+    // Top border (with optional centered label).
+    out.queue(cursor::MoveTo(geom.pane_left, geom.pane_top))?;
+    out.queue(Print(tl))?;
+    let inside_w = geom.pane_width.saturating_sub(2) as usize;
+    let label = &state.border_label;
+    if !label.is_empty() && display_width(label) + 2 <= inside_w {
+        let lw = display_width(label);
+        let left_pad = (inside_w.saturating_sub(lw + 2)) / 2;
+        for _ in 0..left_pad { out.queue(Print(t))?; }
+        out.queue(Print(' '))?;
+        out.queue(Print(label))?;
+        out.queue(Print(' '))?;
+        let right_pad = inside_w.saturating_sub(left_pad + lw + 2);
+        for _ in 0..right_pad { out.queue(Print(t))?; }
+    } else {
+        for _ in 0..inside_w { out.queue(Print(t))?; }
+    }
+    out.queue(Print(tr))?;
+
+    // Side borders.
+    for r in (geom.pane_top + 1)..bottom {
+        out.queue(cursor::MoveTo(geom.pane_left, r))?;
+        out.queue(Print(v))?;
+        out.queue(cursor::MoveTo(right, r))?;
+        out.queue(Print(v))?;
+    }
+
+    // Bottom border.
+    out.queue(cursor::MoveTo(geom.pane_left, bottom))?;
+    out.queue(Print(bl))?;
+    for _ in 0..inside_w { out.queue(Print(b))?; }
+    out.queue(Print(br))?;
+    Ok(())
 }
 
 fn cleanup<W: Write>(out: &mut W, top: u16, height: u16) -> io::Result<()> {

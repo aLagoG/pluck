@@ -166,6 +166,46 @@ struct Cli {
     /// purely a display projection. Honoured by interactive mode only.
     #[arg(long)]
     with_nth: Option<String>,
+
+    /// Whitespace OUTSIDE the border, inside the pane. `T`, `T,LR`, or
+    /// `T,R,B,L` (top, right, bottom, left).
+    #[arg(long)]
+    margin: Option<String>,
+
+    /// Whitespace INSIDE the border, around the content. Same format
+    /// as `--margin`.
+    #[arg(long)]
+    padding: Option<String>,
+
+    /// Border style: none (default), sharp, rounded, bold, double.
+    #[arg(long, value_enum, default_value_t = BorderArg::None)]
+    border: BorderArg,
+
+    /// Optional text to overlay on the top border (visible only when
+    /// `--border` is set).
+    #[arg(long)]
+    border_label: Option<String>,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum BorderArg {
+    None,
+    Sharp,
+    Rounded,
+    Bold,
+    Double,
+}
+
+impl From<BorderArg> for tui::BorderStyle {
+    fn from(b: BorderArg) -> Self {
+        match b {
+            BorderArg::None => tui::BorderStyle::None,
+            BorderArg::Sharp => tui::BorderStyle::Sharp,
+            BorderArg::Rounded => tui::BorderStyle::Rounded,
+            BorderArg::Bold => tui::BorderStyle::Bold,
+            BorderArg::Double => tui::BorderStyle::Double,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -410,6 +450,21 @@ fn read_all_records<R: BufRead>(mut reader: R, sep: u8) -> io::Result<Vec<String
     Ok(out)
 }
 
+/// Parse a `--margin` / `--padding` spec: `T`, `T,LR`, or `T,R,B,L`.
+/// Returns `(top, right, bottom, left)` in rows/cols.
+fn parse_insets(spec: &str) -> Result<tui::Insets, String> {
+    let parts: Vec<u16> = spec
+        .split(',')
+        .map(|p| p.trim().parse::<u16>().map_err(|e| format!("invalid inset {p:?}: {e}")))
+        .collect::<Result<_, _>>()?;
+    Ok(match parts.len() {
+        1 => tui::Insets { top: parts[0], right: parts[0], bottom: parts[0], left: parts[0] },
+        2 => tui::Insets { top: parts[0], right: parts[1], bottom: parts[0], left: parts[1] },
+        4 => tui::Insets { top: parts[0], right: parts[1], bottom: parts[2], left: parts[3] },
+        n => return Err(format!("expected 1, 2, or 4 values, got {n}")),
+    })
+}
+
 /// Derive (Delimiter, Vec<Range>) from the CLI flags, exiting 2 with
 /// a clear message on parse failure.
 fn parse_field_options(cli: &Cli) -> Result<(Delimiter, Vec<Range>), String> {
@@ -571,6 +626,22 @@ fn run_interactive(cli: &Cli) -> ExitCode {
     };
     let with_nth_delim = opts.delimiter.clone();
 
+    // --margin / --padding parsers, with clear error messages.
+    let margin = match cli.margin.as_deref().map(parse_insets).transpose() {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("fuzzy-tui: --margin: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let padding = match cli.padding.as_deref().map(parse_insets).transpose() {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("fuzzy-tui: --padding: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
     let outcome = tui::run(
         inputs,
         tui::InteractiveOptions {
@@ -592,6 +663,10 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             info: if cli.no_info { tui::InfoMode::Hidden } else { cli.info.into() },
             with_nth,
             with_nth_delim,
+            margin,
+            padding,
+            border: cli.border.into(),
+            border_label: cli.border_label.clone().unwrap_or_default(),
         },
     );
     match outcome {
