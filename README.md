@@ -85,22 +85,19 @@ Bundles a parsed pattern, scoring tables, and a per-thread scratch
 
 ## What's deferred
 
-These exist in fzf but aren't ported yet:
+The full gap analysis lives in [`ROADMAP.md`](ROADMAP.md), updated as
+features ship. The headline misses today are:
 
 - `--preview` (run a child command on the cursor item)
-- `--ansi` (preserve ANSI colors from input)
 - `--bind` / custom key maps
-- `--color` themes
-- `--delimiter` / `--nth` field selection
-- `--history` / `--history-size`
-- `--cycle`, `--tail`, `--info` modes
-- the chunk-cache / bitmap optimization that makes incremental typing
-  cheaper
+- `--history` / persistent query history
+- shell integration scripts (`--bash`/`--zsh`/`--fish`)
+- wide-char display widths (CJK/emoji cursor placement)
 
-The current matcher is correct (output matches fzf-0.67.0 byte-for-byte
-on tested inputs) but ~2× slower in real time on a 100k-line corpus.
-The gap is mostly the missing chunk cache plus per-worker matcher
-clones in the rayon scan.
+The matcher is correct (output matches fzf-0.67.0 byte-for-byte on
+tested inputs) and within ~2× of fzf's wall time on a 100k-line corpus.
+The chunk-cache landed but the remaining gap is mostly fzf's hand-
+rolled SIMD `IndexByteTwo` and a streaming sort.
 
 ## Build & test
 
