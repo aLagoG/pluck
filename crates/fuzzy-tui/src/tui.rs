@@ -242,8 +242,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     // Reserve `height` rows by scrolling the buffer up and parking the
     // cursor at the top of the cleared area.
     tty.queue(ScrollUp(height))?;
-    let (_, rows) = terminal::size()?;
-    let top = rows.saturating_sub(height);
+    let mut top = compute_top(height)?;
 
     // If --ansi is on, decompose every input line so the matcher sees
     // visible text and we still have the SGR escapes for rendering.
@@ -322,7 +321,13 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                 }
             }
             Event::Resize(_, _) => {
-                // Just re-render; future revs can recompute `top`.
+                // Recompute the pane's top row from the new terminal
+                // height. The list/header/status/prompt layout is
+                // already height-relative, so updating `top` is enough.
+                top = compute_top(height)?;
+                // Wipe the old footprint so leftover artefacts from
+                // the prior layout don't linger.
+                cleanup(&mut tty, top, height)?;
             }
             _ => {}
         }
@@ -952,6 +957,13 @@ fn write_with_positions<W: Write>(
         out.queue(ResetColor)?;
     }
     Ok(())
+}
+
+/// Top row of the TUI pane (so it sits flush against the bottom of
+/// the terminal). Recomputed on resize so the pane stays anchored.
+fn compute_top(height: u16) -> io::Result<u16> {
+    let (_, rows) = terminal::size()?;
+    Ok(rows.saturating_sub(height))
 }
 
 fn cleanup<W: Write>(out: &mut W, top: u16, height: u16) -> io::Result<()> {
