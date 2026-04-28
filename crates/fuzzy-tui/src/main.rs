@@ -326,6 +326,13 @@ struct Cli {
     /// Different from --phony in that the user can flip it at runtime.
     #[arg(long)]
     disabled: bool,
+
+    /// Keep the cursor on the same item across rescans (e.g. while
+    /// typing refines results). Without this, the cursor stays at
+    /// the same numeric position and may end up pointing at a
+    /// different item.
+    #[arg(long)]
+    track: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -1395,6 +1402,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             input_rx,
             search_disabled: cli.disabled,
             sort_disabled: cli.no_sort,
+            track_cursor: cli.track,
         },
     );
     // After the TUI exits, append the final query to the history

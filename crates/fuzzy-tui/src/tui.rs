@@ -475,6 +475,8 @@ pub struct InteractiveOptions {
     pub search_disabled: bool,
     /// `--no-sort` initial state. Toggled at runtime by `toggle-sort`.
     pub sort_disabled: bool,
+    /// `--track` — keep the cursor on the same item across rescans.
+    pub track_cursor: bool,
 }
 
 impl Default for InteractiveOptions {
@@ -513,6 +515,7 @@ impl Default for InteractiveOptions {
             input_rx: None,
             search_disabled: false,
             sort_disabled: false,
+            track_cursor: false,
         }
     }
 }
@@ -610,6 +613,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.history = opts.history;
     state.search_disabled = opts.search_disabled;
     state.sort_disabled = opts.sort_disabled;
+    state.track_cursor = opts.track_cursor;
     let input_rx = opts.input_rx;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
@@ -816,6 +820,8 @@ struct State {
     /// Whether sort by score is on. Toggled by --no-sort and the
     /// `toggle-sort` action.
     sort_disabled: bool,
+    /// Whether to follow the same item across rescans (--track).
+    track_cursor: bool,
     /// `Some(i)` while the user is browsing history (i indexes
     /// `history`); `None` when the live query is in effect.
     history_idx: Option<usize>,
@@ -899,6 +905,7 @@ impl State {
             history_buffer: String::new(),
             search_disabled: false,
             sort_disabled: false,
+            track_cursor: false,
             cursor_pos: 0,
             last_list_view: ListView::default(),
         };
@@ -1051,37 +1058,50 @@ impl State {
     }
 
     fn refresh_hits(&mut self) {
+        // Snapshot which line_idx the cursor currently points at so we
+        // can re-anchor on it after the rescan if --track is on.
+        let tracked: Option<usize> = if self.track_cursor && !self.hits.is_empty() {
+            Some(self.hits[self.cursor].line_idx)
+        } else {
+            None
+        };
+
         if self.search_disabled {
-            // No filtering: every input becomes a hit in input order.
             self.hits = (0..self.inputs.len())
                 .map(|i| Hit { line_idx: i, positions: None })
                 .collect();
+        } else {
+            let raw = self.matcher.scan_par_with_cache(&self.inputs, &self.cache);
+            let mut hits: Vec<_> = raw
+                .into_iter()
+                .map(|(idx, m)| {
+                    let line = &self.inputs[idx];
+                    (sort_key_for(&m, line, &self.tiebreaks, idx), m, idx)
+                })
+                .collect();
+            if !self.sort_disabled {
+                hits.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            self.hits = hits
+                .into_iter()
+                .map(|(_, m, idx)| Hit {
+                    line_idx: idx,
+                    positions: m.positions,
+                })
+                .collect();
+        }
+
+        // Re-anchor the cursor on the tracked item if it survived
+        // the rescan; otherwise clamp.
+        if let Some(target) = tracked {
+            if let Some(pos) = self.hits.iter().position(|h| h.line_idx == target) {
+                self.cursor = pos;
+            } else {
+                self.cursor = self.cursor.min(self.hits.len().saturating_sub(1));
+            }
+        } else {
             self.cursor = self.cursor.min(self.hits.len().saturating_sub(1));
-            return;
         }
-        // Parallel scan with the per-session refinement cache. As the
-        // user types, every keystroke that adds a character makes the
-        // new query a refinement of the prior one — the cached bitmap
-        // tells us which items still need scoring.
-        let raw = self.matcher.scan_par_with_cache(&self.inputs, &self.cache);
-        let mut hits: Vec<_> = raw
-            .into_iter()
-            .map(|(idx, m)| {
-                let line = &self.inputs[idx];
-                (sort_key_for(&m, line, &self.tiebreaks, idx), m, idx)
-            })
-            .collect();
-        if !self.sort_disabled {
-            hits.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        self.hits = hits
-            .into_iter()
-            .map(|(_, m, idx)| Hit {
-                line_idx: idx,
-                positions: m.positions,
-            })
-            .collect();
-        self.cursor = self.cursor.min(self.hits.len().saturating_sub(1));
     }
 
     fn selected_line(&self) -> &str {
