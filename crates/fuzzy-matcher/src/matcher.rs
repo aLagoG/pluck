@@ -24,6 +24,10 @@ pub struct MatcherOptions {
     /// Field selection per `--nth`. Empty = match against the whole
     /// line, no tokenization performed.
     pub nth: Vec<Range>,
+    /// `--phony` — when true, the matcher accepts every input with
+    /// score 0 regardless of the query. Useful for `--bind`-driven
+    /// UIs where the query is consumed elsewhere (e.g. live grep).
+    pub phony: bool,
 }
 
 impl Default for MatcherOptions {
@@ -33,6 +37,7 @@ impl Default for MatcherOptions {
             scheme: Scheme::Default,
             delimiter: Delimiter::default(),
             nth: Vec::new(),
+            phony: false,
         }
     }
 }
@@ -78,6 +83,7 @@ impl Matcher {
                 scheme,
                 delimiter: Delimiter::default(),
                 nth: Vec::new(),
+                phony: false,
             },
         }
     }
@@ -102,6 +108,9 @@ impl Matcher {
 
     /// Match the pattern against one input; returns `None` for no match.
     pub fn match_str(&mut self, input: &str) -> Option<PatternMatch> {
+        if self.opts.phony {
+            return Some(phony_match());
+        }
         if self.opts.nth.is_empty() {
             let chars = Chars::from_str(input);
             return self
@@ -120,6 +129,9 @@ impl Matcher {
 
     /// Match the pattern against pre-built [`Chars`].
     pub fn match_chars(&mut self, input: &Chars) -> Option<PatternMatch> {
+        if self.opts.phony {
+            return Some(phony_match());
+        }
         if self.opts.nth.is_empty() {
             return self
                 .pattern
@@ -172,12 +184,13 @@ impl Matcher {
         let scoring = &self.scoring;
         let delimiter = &self.opts.delimiter;
         let nth = &self.opts.nth;
+        let phony = self.opts.phony;
         let mut hits: Vec<(usize, crate::pattern::PatternMatch)> = inputs
             .par_iter()
             .enumerate()
             .filter_map(|(idx, item)| {
                 with_thread_slab(|slab| {
-                    match_one(pattern, scoring, slab, delimiter, nth, item.as_ref())
+                    match_one(pattern, scoring, slab, delimiter, nth, phony, item.as_ref())
                         .map(|m| (idx, m))
                 })
             })
@@ -204,6 +217,7 @@ impl Matcher {
         let scoring = &self.scoring;
         let delimiter = &self.opts.delimiter;
         let nth = &self.opts.nth;
+        let phony = self.opts.phony;
         let key = pattern.cache_key();
 
         // Walk inputs in CHUNK_SIZE-sized slices and process each in
@@ -230,7 +244,7 @@ impl Matcher {
                         }
                     }
                     let m = with_thread_slab(|slab| {
-                        match_one(pattern, scoring, slab, delimiter, nth, item.as_ref())
+                        match_one(pattern, scoring, slab, delimiter, nth, phony, item.as_ref())
                     });
                     if let Some(m) = m {
                         local_bitmap.set(off);
@@ -250,20 +264,35 @@ impl Matcher {
 }
 
 /// Single-call helper: dispatch to nth-aware matching when `nth` is
-/// non-empty, else match against the whole line.
+/// non-empty, else match against the whole line. Honours the `phony`
+/// short-circuit before either path.
 fn match_one(
     pattern: &Pattern,
     scoring: &Scoring,
     slab: &mut Slab,
     delimiter: &Delimiter,
     nth: &[Range],
+    phony: bool,
     input: &str,
 ) -> Option<PatternMatch> {
+    if phony {
+        return Some(phony_match());
+    }
     if nth.is_empty() {
         let chars = Chars::from_str(input);
         pattern.match_against(scoring, &chars, Some(slab))
     } else {
         match_with_nth(pattern, scoring, slab, delimiter, nth, input)
+    }
+}
+
+/// The `(score=0, no offsets, no positions)` match returned for every
+/// input when `--phony` is on.
+fn phony_match() -> PatternMatch {
+    PatternMatch {
+        score: 0,
+        offsets: Vec::new(),
+        positions: None,
     }
 }
 

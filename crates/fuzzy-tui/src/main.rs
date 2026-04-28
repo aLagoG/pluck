@@ -313,6 +313,13 @@ struct Cli {
     /// inside a tmux popup, so we don't recurse forever.
     #[arg(long, hide = true)]
     no_tmux: bool,
+
+    /// Disable filtering: every input is "matched" with score 0
+    /// regardless of the query. The query buffer still updates and
+    /// fires --bind actions, so you can build live-grep / wrapper UIs
+    /// where some other process consumes the query.
+    #[arg(long)]
+    phony: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -508,6 +515,7 @@ fn main() -> ExitCode {
         scheme: cli.scheme.into(),
         delimiter,
         nth,
+        phony: cli.phony,
     };
     let matcher = Matcher::new(query, opts);
 
@@ -1236,6 +1244,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
         scheme: cli.scheme.into(),
         delimiter,
         nth,
+        phony: cli.phony,
     };
 
     // For --select-1 / --exit-0 / --sync / --tac we need the full
