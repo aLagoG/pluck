@@ -258,6 +258,13 @@ struct Cli {
     /// input lands.
     #[arg(long)]
     sync: bool,
+
+    /// Shell command to produce input. When stdin is a tty and this
+    /// is set (or the FUZZY_TUI_DEFAULT_COMMAND env var is set), the
+    /// matcher reads the command's stdout instead of waiting on
+    /// stdin. Saves typing pipelines (`fuzzy-tui --cmd 'find . -type f'`).
+    #[arg(long, env = "FUZZY_TUI_DEFAULT_COMMAND")]
+    cmd: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -417,25 +424,14 @@ fn main() -> ExitCode {
         cli.tiebreak.iter().copied().map(Into::into).collect()
     };
 
-    // Slurp stdin so we can hand the full slice to the parallel
-    // matcher. This trades latency-to-first-result for throughput; for
-    // a non-interactive `--filter` that's the right call.
-    let stdin = io::stdin();
-    let mut lines = if cli.read0 {
-        match read_all_records(stdin.lock(), b'\0') {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("fuzzy-tui: failed reading stdin: {e}");
-                return ExitCode::from(2);
-            }
-        }
-    } else {
-        match read_all_lines(stdin.lock()) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("fuzzy-tui: failed reading stdin: {e}");
-                return ExitCode::from(2);
-            }
+    // Slurp stdin (or run --cmd) so we can hand the full slice to the
+    // parallel matcher. This trades latency-to-first-result for
+    // throughput; for non-interactive --filter that's the right call.
+    let mut lines = match read_input_lines(&cli) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fuzzy-tui: failed reading input: {e}");
+            return ExitCode::from(2);
         }
     };
     if cli.tac {
@@ -495,6 +491,52 @@ fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Build the input list according to the CLI: prefer `--cmd` when
+/// stdin is a tty, otherwise read stdin (newline- or NUL-delimited).
+fn read_input_lines(cli: &Cli) -> io::Result<Vec<String>> {
+    let stdin_is_tty = io::stdin().is_terminal();
+    if stdin_is_tty {
+        if let Some(cmd) = cli.cmd.as_deref() {
+            return read_command_lines(cmd, cli.read0);
+        }
+    }
+    let stdin = io::stdin();
+    if cli.read0 {
+        read_all_records(stdin.lock(), b'\0')
+    } else {
+        read_all_lines(stdin.lock())
+    }
+}
+
+/// Split a captured stdout buffer into lines. Pulled out as its own
+/// function so we can unit-test the trailing-empty-record handling.
+fn split_records(stdout: &[u8], null_delim: bool) -> Vec<String> {
+    let sep = if null_delim { b'\0' } else { b'\n' };
+    let mut lines: Vec<String> = stdout
+        .split(|&b| b == sep)
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect();
+    if matches!(lines.last(), Some(s) if s.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+/// Spawn `sh -c CMD`, capture its stdout, split by `\n` (or `\0` when
+/// `null_delim` is set). Stderr is inherited so users see the
+/// command's diagnostics.
+fn read_command_lines(cmd: &str, null_delim: bool) -> io::Result<Vec<String>> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()?;
+    Ok(split_records(&out.stdout, null_delim))
 }
 
 fn read_all_lines<R: BufRead>(reader: R) -> io::Result<Vec<String>> {
@@ -644,12 +686,26 @@ fn shell_split(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod cli_tests {
-    use super::shell_split;
+    use super::{read_command_lines, shell_split, split_records};
     #[test]
     fn shell_split_basic() {
         assert_eq!(shell_split("--foo bar --baz"), vec!["--foo", "bar", "--baz"]);
         assert_eq!(shell_split(""), Vec::<String>::new());
     }
+    #[test]
+    fn split_records_drops_trailing_terminator() {
+        assert_eq!(split_records(b"a\nb\nc\n", false), vec!["a", "b", "c"]);
+        assert_eq!(split_records(b"a\nb\nc", false), vec!["a", "b", "c"]);
+        assert_eq!(split_records(b"", false), Vec::<String>::new());
+        assert_eq!(split_records(b"x\0y\0", true), vec!["x", "y"]);
+    }
+
+    #[test]
+    fn read_command_lines_runs_shell() {
+        let v = read_command_lines("printf 'a\\nb\\nc\\n'", false).unwrap();
+        assert_eq!(v, vec!["a", "b", "c"]);
+    }
+
     #[test]
     fn shell_split_quotes_and_escapes() {
         assert_eq!(
@@ -686,10 +742,10 @@ fn run_interactive(cli: &Cli) -> ExitCode {
         nth,
     };
 
-    let mut inputs = match tui::read_stdin_records(cli.read0) {
+    let mut inputs = match read_input_lines(cli) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("fuzzy-tui: failed to read stdin: {e}");
+            eprintln!("fuzzy-tui: failed to read input: {e}");
             return ExitCode::from(2);
         }
     };
