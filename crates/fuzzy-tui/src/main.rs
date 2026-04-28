@@ -333,6 +333,11 @@ struct Cli {
     /// different item.
     #[arg(long)]
     track: bool,
+
+    /// Don't set the terminal window title (default: set it to
+    /// `fuzzy-tui` while running and restore on exit).
+    #[arg(long)]
+    no_title: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -1403,6 +1408,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             search_disabled: cli.disabled,
             sort_disabled: cli.no_sort,
             track_cursor: cli.track,
+            set_title: !cli.no_title,
         },
     );
     // After the TUI exits, append the final query to the history

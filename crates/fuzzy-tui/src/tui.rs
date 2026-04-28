@@ -477,6 +477,8 @@ pub struct InteractiveOptions {
     pub sort_disabled: bool,
     /// `--track` — keep the cursor on the same item across rescans.
     pub track_cursor: bool,
+    /// Set the terminal window title to "fuzzy-tui" while running.
+    pub set_title: bool,
 }
 
 impl Default for InteractiveOptions {
@@ -516,6 +518,7 @@ impl Default for InteractiveOptions {
             search_disabled: false,
             sort_disabled: false,
             track_cursor: false,
+            set_title: true,
         }
     }
 }
@@ -542,6 +545,11 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     let _raw = RawGuard::enter()?;
     let _mouse = if opts.mouse {
         Some(MouseGuard::enter(&mut tty)?)
+    } else {
+        None
+    };
+    let _title = if opts.set_title {
+        Some(TitleGuard::set(&mut tty, "fuzzy-tui")?)
     } else {
         None
     };
@@ -2165,6 +2173,27 @@ impl RawGuard {
 impl Drop for RawGuard {
     fn drop(&mut self) {
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// RAII wrapper for the terminal window title (OSC 0). On enter we
+/// set the title to `name`; on drop we clear it. There's no portable
+/// way to query and restore the prior title, so "clear" is the best
+/// we can do — most terminals will fall back to their default
+/// (e.g. the shell process name).
+struct TitleGuard;
+
+impl TitleGuard {
+    fn set<W: Write>(out: &mut W, name: &str) -> io::Result<Self> {
+        write!(out, "\x1b]0;{name}\x07")?;
+        out.flush()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for TitleGuard {
+    fn drop(&mut self) {
+        let _ = std::io::stderr().write_all(b"\x1b]0;\x07");
     }
 }
 
