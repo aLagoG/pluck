@@ -26,10 +26,13 @@ use crate::ansi::Decorated;
 
 use crossterm::{
     cursor,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType, ScrollUp},
-    QueueableCommand,
+    ExecutableCommand, QueueableCommand,
 };
 
 use fuzzy_matcher::{
@@ -277,6 +280,8 @@ pub struct InteractiveOptions {
     pub no_unicode: bool,
     /// Tab stop width in display columns.
     pub tabstop: u16,
+    /// Enable mouse handling (click + scroll). Default true.
+    pub mouse: bool,
 }
 
 impl Default for InteractiveOptions {
@@ -306,6 +311,7 @@ impl Default for InteractiveOptions {
             no_bold: false,
             no_unicode: false,
             tabstop: 8,
+            mouse: true,
         }
     }
 }
@@ -324,6 +330,11 @@ pub enum Outcome {
 pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome> {
     let mut tty = open_tty_writer()?;
     let _raw = RawGuard::enter()?;
+    let _mouse = if opts.mouse {
+        Some(MouseGuard::enter(&mut tty)?)
+    } else {
+        None
+    };
     let height = opts.height.max(4);
     // Reserve `height` rows by scrolling the buffer up and parking the
     // cursor at the top of the cleared area.
@@ -390,7 +401,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     }
 
     let outcome = loop {
-        render(&mut tty, &state, top)?;
+        render(&mut tty, &mut state, top)?;
         tty.flush()?;
         if !event::poll(Duration::from_millis(500))? {
             continue;
@@ -424,6 +435,25 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                 // Wipe the old footprint so leftover artefacts from
                 // the prior layout don't linger.
                 cleanup(&mut tty, top, height)?;
+            }
+            Event::Mouse(m) => {
+                if let Some(act) = handle_mouse(&mut state, m) {
+                    match act {
+                        Action::Continue => {}
+                        Action::Accept => {
+                            let lines = state.accepted_lines();
+                            break Outcome::Selected {
+                                lines,
+                                query: state.query.clone(),
+                            };
+                        }
+                        Action::Cancel => {
+                            break Outcome::Cancelled {
+                                query: state.query.clone(),
+                            };
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -498,6 +528,18 @@ struct State {
     tabstop: u16,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
+    /// Last-rendered list viewport — terminal-row of the first list
+    /// row, items-per-viewport, index of the first visible item, and
+    /// row stride. Used to map mouse clicks to list items.
+    last_list_view: ListView,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ListView {
+    top_row: u16,
+    items: usize,
+    first: usize,
+    stride: usize,
 }
 
 #[derive(Clone)]
@@ -549,6 +591,7 @@ impl State {
             no_unicode: false,
             tabstop: 8,
             cursor_pos: 0,
+            last_list_view: ListView::default(),
         };
         s.refresh_hits();
         s
@@ -875,7 +918,7 @@ fn handle_key(state: &mut State, key: KeyEvent) -> Action {
     }
 }
 
-fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
+fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> {
     let total = state.inputs.len();
     let matched = state.hits.len();
 
@@ -1078,6 +1121,14 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     let cursor_col = inner_left as usize + prompt_cols + query_prefix_cols;
     out.queue(cursor::MoveTo(cursor_col as u16, row_at(prompt_row)))?;
     out.queue(cursor::Show)?;
+
+    // Snapshot the list viewport so mouse handlers can map row → item.
+    state.last_list_view = ListView {
+        top_row: row_at(list_start),
+        items: list_items_capacity,
+        first,
+        stride: row_stride,
+    };
     Ok(())
 }
 
@@ -1203,6 +1254,40 @@ fn write_with_positions<W: Write>(
         out.queue(ResetColor)?;
     }
     Ok(())
+}
+
+/// Translate a mouse event into a state mutation. Returns `None` if
+/// the event isn't actionable.
+fn handle_mouse(state: &mut State, m: MouseEvent) -> Option<Action> {
+    match m.kind {
+        MouseEventKind::ScrollUp => {
+            state.move_cursor(-1);
+            Some(Action::Continue)
+        }
+        MouseEventKind::ScrollDown => {
+            state.move_cursor(1);
+            Some(Action::Continue)
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            // Map the click row to a list item using the snapshot
+            // recorded by the last render pass.
+            let view = state.last_list_view;
+            if view.stride == 0 || m.row < view.top_row {
+                return Some(Action::Continue);
+            }
+            let row_off = (m.row - view.top_row) as usize;
+            let slot = row_off / view.stride;
+            if slot >= view.items {
+                return Some(Action::Continue);
+            }
+            let item_idx = view.first + slot;
+            if item_idx < state.hits.len() {
+                state.cursor = item_idx;
+            }
+            Some(Action::Continue)
+        }
+        _ => None,
+    }
 }
 
 /// Top row of the TUI pane (so it sits flush against the bottom of
@@ -1381,5 +1466,24 @@ impl RawGuard {
 impl Drop for RawGuard {
     fn drop(&mut self) {
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// RAII wrapper for mouse capture. Disable on drop so the terminal
+/// stops swallowing pointer events when we exit.
+struct MouseGuard;
+
+impl MouseGuard {
+    fn enter<W: Write>(out: &mut W) -> io::Result<Self> {
+        out.execute(EnableMouseCapture)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MouseGuard {
+    fn drop(&mut self) {
+        // Best effort — write directly to stderr so we don't depend on
+        // the original handle still being open.
+        let _ = std::io::stderr().execute(DisableMouseCapture);
     }
 }

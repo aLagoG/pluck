@@ -213,6 +213,10 @@ struct Cli {
     /// expand to the next multiple of this value.
     #[arg(long, default_value_t = 8)]
     tabstop: u16,
+
+    /// Disable mouse handling (clicks + scroll). On by default.
+    #[arg(long)]
+    no_mouse: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -701,6 +705,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             no_bold: cli.no_bold,
             no_unicode: cli.no_unicode,
             tabstop: cli.tabstop.max(1),
+            mouse: !cli.no_mouse,
         },
     );
     match outcome {
