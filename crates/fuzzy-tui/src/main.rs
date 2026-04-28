@@ -10,7 +10,8 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 
 use fuzzy_matcher::{
-    CaseMode, FuzzyAlgo, Matcher, MatcherOptions, PatternOptions, Scheme,
+    default_tiebreaks_for_scheme, sort_key, CaseMode, FuzzyAlgo, Matcher, MatcherOptions,
+    PatternOptions, Scheme, Tiebreak,
 };
 
 /// fzf-compatible fuzzy finder.
@@ -53,9 +54,36 @@ struct Cli {
     #[arg(long)]
     no_sort: bool,
 
+    /// Comma-separated tiebreak chain (default depends on `--scheme`).
+    /// Valid values: chunk, length, pathname, begin, end. Index is
+    /// implicit (always last).
+    #[arg(long, value_delimiter = ',')]
+    tiebreak: Vec<TiebreakArg>,
+
     /// Print the score before each line (`<score>\t<line>`).
     #[arg(long)]
     show_score: bool,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum TiebreakArg {
+    Chunk,
+    Length,
+    Pathname,
+    Begin,
+    End,
+}
+
+impl From<TiebreakArg> for Tiebreak {
+    fn from(t: TiebreakArg) -> Self {
+        match t {
+            TiebreakArg::Chunk => Tiebreak::Chunk,
+            TiebreakArg::Length => Tiebreak::Length,
+            TiebreakArg::Pathname => Tiebreak::Pathname,
+            TiebreakArg::Begin => Tiebreak::Begin,
+            TiebreakArg::End => Tiebreak::End,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -130,15 +158,28 @@ fn main() -> ExitCode {
     };
     let mut matcher = Matcher::new(query, opts);
 
+    // Pick the tiebreak chain: explicit `--tiebreak` overrides the
+    // scheme default.
+    let tiebreaks: Vec<Tiebreak> = if cli.tiebreak.is_empty() {
+        default_tiebreaks_for_scheme(cli.scheme.into())
+    } else {
+        cli.tiebreak.iter().copied().map(Into::into).collect()
+    };
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let no_sort = cli.no_sort;
 
-    let mut hits: Vec<(i32, String)> = Vec::new();
+    // (sort_key, score, line) — sort_key used to order, score for output.
+    let mut hits: Vec<(Vec<u16>, i32, String)> = Vec::new();
+    let mut input_index: u32 = 0;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
-        let Some(m) = matcher.match_str(&line) else { continue };
+        let Some(m) = matcher.match_str(&line) else {
+            input_index = input_index.wrapping_add(1);
+            continue;
+        };
         if no_sort {
             if cli.show_score {
                 let _ = writeln!(out, "{}\t{}", m.score, line);
@@ -146,18 +187,19 @@ fn main() -> ExitCode {
                 let _ = writeln!(out, "{}", line);
             }
         } else {
-            hits.push((m.score, line));
+            let mut key = sort_key(m.score, &m, &line, &tiebreaks);
+            // Stable tiebreak: original input position (so equal items
+            // come out in insertion order).
+            key.push((input_index >> 16) as u16);
+            key.push((input_index & 0xFFFF) as u16);
+            hits.push((key, m.score, line));
         }
+        input_index = input_index.wrapping_add(1);
     }
 
     if !no_sort {
-        // Default tiebreak: score desc, then length asc, then byte order.
-        hits.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.len().cmp(&b.1.len()))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        for (score, line) in &hits {
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, score, line) in &hits {
             if cli.show_score {
                 let _ = writeln!(out, "{}\t{}", score, line);
             } else {
