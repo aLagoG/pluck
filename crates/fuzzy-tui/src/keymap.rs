@@ -57,6 +57,9 @@ pub enum KeyAction {
     PreviousHistory,
     /// Walk one entry forward (eventually restoring the live query).
     NextHistory,
+    /// Suspend the process (raise SIGTSTP) — leaves raw mode + mouse
+    /// capture cleanly first, re-enters them on resume.
+    Suspend,
 }
 
 /// A normalised key. We canonicalise so equivalent crossterm
@@ -206,6 +209,7 @@ pub fn parse_action(name: &str) -> Option<KeyAction> {
         "ignore" => Ignore,
         "previous-history" | "prev-history" => PreviousHistory,
         "next-history" => NextHistory,
+        "suspend" => Suspend,
         _ => return None,
     })
 }

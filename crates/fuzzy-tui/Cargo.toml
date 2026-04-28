@@ -15,4 +15,5 @@ path = "src/main.rs"
 fuzzy-matcher = { workspace = true }
 clap = { workspace = true }
 crossterm = { workspace = true }
+libc = { workspace = true }
 unicode-width = { workspace = true }

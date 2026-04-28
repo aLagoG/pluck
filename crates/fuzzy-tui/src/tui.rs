@@ -635,6 +635,12 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                             query: state.query.clone(),
                         };
                     }
+                    Action::Suspend => {
+                        suspend_to_shell(&mut tty, opts.mouse, top, height)?;
+                        // Pane footprint may have moved while we were
+                        // suspended; recompute and force a redraw.
+                        top = compute_top(height)?;
+                    }
                 }
             }
             Event::Resize(_, _) => {
@@ -666,6 +672,12 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                             break Outcome::Cancelled {
                                 query: state.query.clone(),
                             };
+                        }
+                        Action::Suspend => {
+                            // (Mouse can't trigger this today, but
+                            // future bindings could.)
+                            suspend_to_shell(&mut tty, opts.mouse, top, height)?;
+                            top = compute_top(height)?;
                         }
                     }
                 }
@@ -785,6 +797,9 @@ enum Action {
     Continue,
     Accept,
     Cancel,
+    /// Bubble up so the event loop can tear down terminal state,
+    /// raise SIGTSTP, and re-arm on resume.
+    Suspend,
 }
 
 impl State {
@@ -1151,6 +1166,7 @@ fn default_action_for(k: &Key, raw: &KeyEvent) -> Vec<KeyAction> {
         (KeyCode::Delete, _) => vec![DeleteChar],
         (KeyCode::Char('w'), true) => vec![BackwardKillWord],
         (KeyCode::Char('u'), true) => vec![ClearQuery],
+        (KeyCode::Char('z'), true) => vec![Suspend],
         (KeyCode::Char(_), false) => {
             // Self-insert. Pull the character from the *raw* event so
             // we get the original case (Key::from_event lowercases).
@@ -1232,6 +1248,7 @@ fn dispatch_action(state: &mut State, action: &KeyAction) -> Action {
         Ignore => {}
         PreviousHistory => state.previous_history(),
         NextHistory => state.next_history(),
+        Suspend => return Action::Suspend,
     }
     Action::Continue
 }
@@ -1727,6 +1744,39 @@ fn render_preview<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Resu
         // Trailing reset so input ANSI doesn't leak into the next row.
         out.queue(Print("\x1b[0m"))?;
     }
+    Ok(())
+}
+
+/// Tear down the TUI's terminal customisations, raise SIGTSTP so
+/// the kernel suspends us, and rebuild the customisations on resume.
+/// Mirrors what most readline programs do for Ctrl-Z.
+fn suspend_to_shell<W: Write>(
+    tty: &mut W,
+    had_mouse: bool,
+    top: u16,
+    height: u16,
+) -> io::Result<()> {
+    cleanup(tty, top, height)?;
+    if had_mouse {
+        let _ = tty.execute(DisableMouseCapture);
+    }
+    terminal::disable_raw_mode()?;
+    tty.queue(cursor::Show)?;
+    tty.flush()?;
+
+    // Hand control back to the shell. The kernel suspends us until a
+    // SIGCONT (typically `fg`) wakes us up.
+    unsafe {
+        libc::raise(libc::SIGTSTP);
+    }
+
+    // Resumed. Re-arm everything in the same order `run` did.
+    terminal::enable_raw_mode()?;
+    if had_mouse {
+        tty.execute(EnableMouseCapture)?;
+    }
+    tty.queue(terminal::ScrollUp(height))?;
+    tty.flush()?;
     Ok(())
 }
 
