@@ -301,6 +301,18 @@ struct Cli {
     /// Root directory for the built-in walker (default current dir).
     #[arg(long, default_value = ".")]
     walker_root: String,
+
+    /// Run inside a tmux popup. Requires `$TMUX` to be set. Optional
+    /// argument is `[POS][,WIDTH,HEIGHT]` where POS is `center` (default)
+    /// and W/H are tmux size specs (e.g. `80%`, `40`). Bare `--tmux`
+    /// uses `center,80%,60%`.
+    #[arg(long, num_args = 0..=1, default_missing_value = "center,80%,60%")]
+    tmux: Option<String>,
+
+    /// Internal: marks the inner invocation when we relaunch ourselves
+    /// inside a tmux popup, so we don't recurse forever.
+    #[arg(long, hide = true)]
+    no_tmux: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -434,6 +446,17 @@ fn print_shell_script(label: &str, script: &str) {
 
 fn main() -> ExitCode {
     let cli = parse_cli();
+
+    // --tmux: relaunch ourselves inside a popup with stdin/stdout
+    // stitched through temp files. Skip when --no-tmux is set (the
+    // inner invocation we just spawned).
+    if cli.tmux.is_some() && !cli.no_tmux {
+        if std::env::var_os("TMUX").is_some() {
+            return relaunch_in_tmux_popup(&cli);
+        }
+        eprintln!("fuzzy-tui: --tmux requires $TMUX to be set");
+        return ExitCode::from(2);
+    }
 
     if cli.bash {
         print_shell_script("key-bindings.bash", BASH_KEY_BINDINGS);
@@ -675,6 +698,114 @@ fn split_records(stdout: &[u8], null_delim: bool) -> Vec<String> {
         lines.pop();
     }
     lines
+}
+
+/// Re-spawn ourselves inside a `tmux display-popup`. Stages stdin to
+/// a temp file (the popup can't inherit a piped stdin) and captures
+/// stdout to another temp file, then prints it after the popup exits.
+fn relaunch_in_tmux_popup(cli: &Cli) -> ExitCode {
+    let spec = cli.tmux.as_deref().unwrap_or("center,80%,60%");
+    let (width, height) = parse_tmux_size(spec).unwrap_or(("80%".into(), "60%".into()));
+
+    // Temp files for stdin / stdout passthrough.
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let in_path = dir.join(format!("fuzzy-tui-{pid}.in"));
+    let out_path = dir.join(format!("fuzzy-tui-{pid}.out"));
+
+    // Capture stdin into in_path. If stdin is a tty, leave it empty so
+    // the inner invocation falls through to --cmd / walker.
+    if !io::stdin().is_terminal() {
+        match std::fs::File::create(&in_path)
+            .and_then(|mut f| io::copy(&mut io::stdin(), &mut f).map(|_| f))
+        {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("fuzzy-tui: --tmux stdin stage failed: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    // Empty out file so we always have something to read after.
+    let _ = std::fs::File::create(&out_path);
+
+    // Build the inner command. Strip --tmux from argv and add
+    // --no-tmux so the inner invocation runs the picker for real.
+    let exe = std::env::current_exe().unwrap_or_else(|_| "fuzzy-tui".into());
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut inner_args: Vec<String> = Vec::with_capacity(argv.len() + 1);
+    let mut i = 0;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--tmux" {
+            // Skip its optional value too if it doesn't start with '-'.
+            if argv.get(i + 1).map_or(false, |v| !v.starts_with('-')) {
+                i += 1;
+            }
+        } else if a.starts_with("--tmux=") {
+            // bundled value form
+        } else {
+            inner_args.push(a.clone());
+        }
+        i += 1;
+    }
+    inner_args.push("--no-tmux".into());
+
+    let inner_cmd = format!(
+        "{} {} < {} > {}",
+        sh_quote(&exe.to_string_lossy()),
+        inner_args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" "),
+        sh_quote(&in_path.to_string_lossy()),
+        sh_quote(&out_path.to_string_lossy()),
+    );
+
+    let status = std::process::Command::new("tmux")
+        .args(["display-popup", "-E", "-w", &width, "-h", &height, "--",
+               "sh", "-c", &inner_cmd])
+        .status();
+
+    let exit = match status {
+        Ok(s) => s.code().unwrap_or(1) as u8,
+        Err(e) => {
+            eprintln!("fuzzy-tui: --tmux: tmux invocation failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Replay captured stdout, then clean up.
+    if let Ok(body) = std::fs::read(&out_path) {
+        let _ = std::io::Write::write_all(&mut io::stdout().lock(), &body);
+    }
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+
+    ExitCode::from(exit)
+}
+
+/// Parse `[POS][,WIDTH,HEIGHT]`. POS is currently informational only.
+fn parse_tmux_size(spec: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = spec.split(',').collect();
+    match parts.as_slice() {
+        [_pos] => Some(("80%".into(), "60%".into())),
+        [_pos, w, h] => Some((w.to_string(), h.to_string())),
+        _ => None,
+    }
+}
+
+/// POSIX shell quote (matches the `shell_quote` in tui.rs but lives
+/// here to avoid a cross-module dep).
+fn sh_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Spawn a background thread that reads input incrementally and
