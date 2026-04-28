@@ -452,6 +452,9 @@ pub struct InteractiveOptions {
     pub preview_cmd: Option<String>,
     /// Where the preview pane sits and how big it is.
     pub preview_window: PreviewWindow,
+    /// Loaded query history (oldest first). The
+    /// `previous-history` / `next-history` actions walk this list.
+    pub history: Vec<String>,
 }
 
 impl Default for InteractiveOptions {
@@ -486,6 +489,7 @@ impl Default for InteractiveOptions {
             expect_keys: Vec::new(),
             preview_cmd: None,
             preview_window: PreviewWindow::default(),
+            history: Vec::new(),
         }
     }
 }
@@ -580,6 +584,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.expect_keys = opts.expect_keys;
     state.preview_cmd = opts.preview_cmd;
     state.preview_window = opts.preview_window;
+    state.history = opts.history;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -746,6 +751,14 @@ struct State {
     preview_window: PreviewWindow,
     /// Cached preview output, with the line_idx it was generated for.
     preview_cache: Option<(usize, String)>,
+    /// Persistent query history (oldest first).
+    history: Vec<String>,
+    /// `Some(i)` while the user is browsing history (i indexes
+    /// `history`); `None` when the live query is in effect.
+    history_idx: Option<usize>,
+    /// The live query, stashed when the user steps into history so
+    /// `next-history` past the newest entry restores it.
+    history_buffer: String,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
     /// Last-rendered list viewport — terminal-row of the first list
@@ -815,6 +828,9 @@ impl State {
             preview_cmd: None,
             preview_window: PreviewWindow::default(),
             preview_cache: None,
+            history: Vec::new(),
+            history_idx: None,
+            history_buffer: String::new(),
             cursor_pos: 0,
             last_list_view: ListView::default(),
         };
@@ -833,7 +849,9 @@ impl State {
     }
 
     /// Apply a closure that may mutate `query` + `cursor_pos`, then
-    /// re-parse + refresh hits if the query actually changed.
+    /// re-parse + refresh hits if the query actually changed. Any
+    /// in-flight history navigation is torn down — typing puts the
+    /// user back in "live edit" mode.
     fn edit<F: FnOnce(&mut String, &mut usize)>(&mut self, f: F) {
         let before = self.query.clone();
         f(&mut self.query, &mut self.cursor_pos);
@@ -842,6 +860,8 @@ impl State {
             self.cursor_pos = len;
         }
         if self.query != before {
+            self.history_idx = None;
+            self.history_buffer.clear();
             self.matcher.set_query(&self.query);
             self.refresh_hits();
         }
@@ -926,6 +946,40 @@ impl State {
 
     fn cursor_to_end(&mut self) {
         self.cursor_pos = self.query.chars().count();
+    }
+
+    /// Step one entry back in history. Stashes the live query the
+    /// first time we leave it so `next_history` past the end restores it.
+    fn previous_history(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let new_idx = match self.history_idx {
+            None => {
+                self.history_buffer = self.query.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.history_idx = Some(new_idx);
+        let entry = self.history[new_idx].clone();
+        self.set_query(entry);
+    }
+
+    /// Step one entry forward. At the newest entry, one more `next`
+    /// returns to the live query buffer.
+    fn next_history(&mut self) {
+        let Some(i) = self.history_idx else { return };
+        if i + 1 >= self.history.len() {
+            self.history_idx = None;
+            let live = std::mem::take(&mut self.history_buffer);
+            self.set_query(live);
+        } else {
+            self.history_idx = Some(i + 1);
+            let entry = self.history[i + 1].clone();
+            self.set_query(entry);
+        }
     }
 
     fn refresh_hits(&mut self) {
@@ -1176,6 +1230,8 @@ fn dispatch_action(state: &mut State, action: &KeyAction) -> Action {
             }
         }
         Ignore => {}
+        PreviousHistory => state.previous_history(),
+        NextHistory => state.next_history(),
     }
     Action::Continue
 }

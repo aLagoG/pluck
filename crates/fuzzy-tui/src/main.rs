@@ -279,6 +279,17 @@ struct Cli {
     /// Print fish key-bindings + completion script to stdout, then exit.
     #[arg(long, exclusive = true)]
     fish: bool,
+
+    /// Persistent query history file. On startup, accept-on-exit appends
+    /// the final query; previous-history / next-history actions walk
+    /// the file. When set, Ctrl-P / Ctrl-N default to history navigation
+    /// instead of moving the list cursor.
+    #[arg(long)]
+    history: Option<String>,
+
+    /// Cap the on-disk history at this many entries (default 1000).
+    #[arg(long, default_value_t = 1000)]
+    history_size: usize,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -628,18 +639,53 @@ fn parse_expect(spec: Option<&str>) -> Result<Vec<keymap::Key>, String> {
     Ok(out)
 }
 
-/// Combine repeated `--bind` flags into a single (Key → actions) map.
-/// Later flags overwrite earlier ones for the same key.
-fn build_bindings(specs: &[String]) -> Result<Vec<(keymap::Key, Vec<keymap::KeyAction>)>, String> {
+/// Combine repeated `--bind` flags (and the history defaults when
+/// `with_history` is true) into a single (Key → actions) map.
+/// Later entries overwrite earlier ones for the same key, so user
+/// `--bind` always wins over the history defaults.
+fn build_bindings(
+    specs: &[String],
+    with_history: bool,
+) -> Result<Vec<(keymap::Key, Vec<keymap::KeyAction>)>, String> {
+    use keymap::KeyAction;
     let mut out: Vec<(keymap::Key, Vec<keymap::KeyAction>)> = Vec::new();
+    if with_history {
+        // Match fzf: when --history is set, ctrl-p / ctrl-n become
+        // history navigation (overriding the default cursor moves).
+        let prev = keymap::parse_key("ctrl-p").unwrap();
+        let next = keymap::parse_key("ctrl-n").unwrap();
+        out.push((prev, vec![KeyAction::PreviousHistory]));
+        out.push((next, vec![KeyAction::NextHistory]));
+    }
     for spec in specs {
         for (k, acts) in keymap::parse_bind_spec(spec)? {
-            // Drop any prior binding for this key.
             out.retain(|(prev, _)| *prev != k);
             out.push((k, acts));
         }
     }
     Ok(out)
+}
+
+/// Append `query` to `path`, capping total entries at `max`.
+/// Best-effort — IO errors are swallowed by the caller.
+fn append_history(path: &str, query: &str, max: usize) -> io::Result<()> {
+    let prior: Vec<String> = std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.lines().filter(|l| !l.is_empty()).map(String::from).collect())
+        .unwrap_or_default();
+    // Dedupe against the last entry — typing the same query twice
+    // shouldn't bloat the file.
+    if prior.last().map(String::as_str) == Some(query) {
+        return Ok(());
+    }
+    let mut new_history = prior;
+    new_history.push(query.to_string());
+    if new_history.len() > max {
+        let drop = new_history.len() - max;
+        new_history.drain(0..drop);
+    }
+    let body = new_history.join("\n") + "\n";
+    std::fs::write(path, body)
 }
 
 /// Parse a `--margin` / `--padding` spec: `T`, `T,LR`, or `T,R,B,L`.
@@ -805,6 +851,20 @@ fn run_interactive(cli: &Cli) -> ExitCode {
     let separator: u8 = if cli.print0 { b'\0' } else { b'\n' };
     let initial_query = cli.query.clone().unwrap_or_default();
 
+    // Load persistent history (if any). Errors are non-fatal — a
+    // missing file just means an empty initial history.
+    let history = cli
+        .history
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
     // --select-1 / --exit-0 short-circuit before launching the TUI.
     if cli.select_1 || cli.exit_0 {
         let probe = Matcher::new(&initial_query, opts.clone());
@@ -883,7 +943,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             no_unicode: cli.no_unicode,
             tabstop: cli.tabstop.max(1),
             mouse: !cli.no_mouse,
-            bindings: match build_bindings(&cli.bind) {
+            bindings: match build_bindings(&cli.bind, cli.history.is_some()) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("fuzzy-tui: --bind: {e}");
@@ -905,8 +965,24 @@ fn run_interactive(cli: &Cli) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            history,
         },
     );
+    // After the TUI exits, append the final query to the history
+    // file (if configured). Dedupes against the last entry; trims to
+    // --history-size from the front.
+    let final_query = match &outcome {
+        Ok(tui::Outcome::Selected { query, .. }) | Ok(tui::Outcome::Cancelled { query }) => {
+            Some(query.clone())
+        }
+        Err(_) => None,
+    };
+    if let (Some(path), Some(q)) = (cli.history.as_deref(), final_query) {
+        if !q.is_empty() {
+            let _ = append_history(path, &q, cli.history_size);
+        }
+    }
+
     match outcome {
         Ok(tui::Outcome::Selected { lines, query, expect_key }) => {
             // --expect: emit the key name on the *very first* line so

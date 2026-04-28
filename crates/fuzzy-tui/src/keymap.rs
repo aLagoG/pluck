@@ -53,6 +53,10 @@ pub enum KeyAction {
     DeselectAll,
     /// No-op — useful for masking a binding (e.g. `--bind ctrl-c:ignore`).
     Ignore,
+    /// Walk one entry back in the persistent query history.
+    PreviousHistory,
+    /// Walk one entry forward (eventually restoring the live query).
+    NextHistory,
 }
 
 /// A normalised key. We canonicalise so equivalent crossterm
@@ -200,6 +204,8 @@ pub fn parse_action(name: &str) -> Option<KeyAction> {
         "select-all" => SelectAll,
         "deselect-all" => DeselectAll,
         "ignore" => Ignore,
+        "previous-history" | "prev-history" => PreviousHistory,
+        "next-history" => NextHistory,
         _ => return None,
     })
 }
