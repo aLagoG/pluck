@@ -210,6 +210,21 @@ impl Pattern {
         self.case_sensitive
     }
 
+    /// True when the parsed pattern is exactly one non-inverted fuzzy
+    /// term — the hot common case during interactive typing. Lets the
+    /// matcher skip the AND/OR set-loop in `extended_match`.
+    fn is_simple_fuzzy(&self) -> bool {
+        if !self.extended || self.term_sets.len() != 1 {
+            return false;
+        }
+        let set = &self.term_sets[0];
+        if set.len() != 1 {
+            return false;
+        }
+        let t = &set[0];
+        !t.inv && matches!(t.typ, TermType::Fuzzy)
+    }
+
     /// Match the pattern against one input. Returns `None` for no match.
     pub fn match_against(
         &self,
@@ -222,6 +237,32 @@ impl Pattern {
                 score: 0,
                 offsets: Vec::new(),
                 positions: if self.with_pos { Some(Vec::new()) } else { None },
+            });
+        }
+
+        // Fast path: a single non-inverted fuzzy term in extended mode
+        // is by far the common case during typing. Skip the per-set
+        // bookkeeping and call the matcher directly.
+        if self.extended && self.is_simple_fuzzy() {
+            let term = &self.term_sets[0][0];
+            let func = self.fuzzy_algo.as_fn();
+            let (res, pos) = func(
+                scoring,
+                term.case_sensitive,
+                term.normalize,
+                self.forward,
+                input,
+                &term.text,
+                self.with_pos,
+                slab,
+            );
+            if res.start < 0 {
+                return None;
+            }
+            return Some(PatternMatch {
+                score: res.score,
+                offsets: vec![(res.start, res.end)],
+                positions: pos,
             });
         }
 
