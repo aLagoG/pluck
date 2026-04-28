@@ -6,6 +6,7 @@
 //! shepherd the lower-level pieces.
 
 use crate::chars::Chars;
+use crate::chunk_cache::{ChunkBitmap, ChunkCache, CHUNK_SIZE};
 use crate::pattern::{Pattern, PatternMatch, PatternOptions};
 use crate::score::{Scheme, Scoring};
 use crate::slab::Slab;
@@ -147,6 +148,67 @@ impl Matcher {
         hits.sort_by_key(|(idx, _)| *idx);
         hits
     }
+
+    /// Like [`scan_par`](Self::scan_par) but consults a [`ChunkCache`]
+    /// to skip items already filtered out by a refinement of an earlier
+    /// query. Caller passes the same `cache` across calls — clear it
+    /// whenever `inputs` changes (chunk indices wouldn't line up).
+    pub fn scan_par_with_cache<I>(
+        &self,
+        inputs: &[I],
+        cache: &ChunkCache,
+    ) -> Vec<(usize, crate::pattern::PatternMatch)>
+    where
+        I: AsRef<str> + Sync,
+    {
+        use rayon::prelude::*;
+
+        let pattern = &self.pattern;
+        let scoring = &self.scoring;
+        let key = pattern.cache_key();
+
+        // Walk inputs in CHUNK_SIZE-sized slices and process each in
+        // parallel. Within a chunk, consult the cache; for full chunks
+        // store the resulting bitmap on the way out.
+        let chunks: Vec<(usize, &[I])> = inputs.chunks(CHUNK_SIZE).enumerate().collect();
+        let mut hits: Vec<(usize, crate::pattern::PatternMatch)> = chunks
+            .par_iter()
+            .flat_map_iter(|&(chunk_idx, chunk)| {
+                let base = chunk_idx * CHUNK_SIZE;
+                let chunk_size = chunk.len();
+                let preset_mask = key.as_deref().and_then(|k| {
+                    cache
+                        .lookup(chunk_idx, k)
+                        .or_else(|| cache.search_superset(chunk_idx, k))
+                });
+                let mut local_bitmap = ChunkBitmap::default();
+                let mut matches: Vec<(usize, crate::pattern::PatternMatch)> = Vec::new();
+                let mut match_count = 0usize;
+                for (off, item) in chunk.iter().enumerate() {
+                    if let Some(mask) = preset_mask.as_ref() {
+                        if !mask.get(off) {
+                            continue;
+                        }
+                    }
+                    let chars = Chars::from_str(item.as_ref());
+                    let m = with_thread_slab(|slab| {
+                        pattern.match_against(scoring, &chars, Some(slab))
+                    });
+                    if let Some(m) = m {
+                        local_bitmap.set(off);
+                        match_count += 1;
+                        matches.push((base + off, m));
+                    }
+                }
+                if let Some(k) = key.as_deref() {
+                    cache.add(chunk_idx, chunk_size, k, local_bitmap, match_count);
+                }
+                matches.into_iter()
+            })
+            .collect();
+        hits.sort_by_key(|(idx, _)| *idx);
+        hits
+    }
 }
 
 thread_local! {
@@ -191,6 +253,45 @@ mod tests {
         let lines = vec!["foo", "bar", "baz"];
         let hits = m.match_many(lines);
         assert_eq!(hits.len(), 3);
+    }
+
+    #[test]
+    fn scan_par_with_cache_matches_uncached() {
+        // 3 chunks worth of inputs to exercise multi-chunk parallel
+        // dispatch and the cache add/lookup paths.
+        let lines: Vec<String> = (0..(CHUNK_SIZE * 3))
+            .map(|i| format!("item-{:05}-foo-bar", i))
+            .collect();
+        let cache = ChunkCache::new();
+        let m = Matcher::new("foo", MatcherOptions::default());
+
+        let serial: Vec<(usize, i32)> = m
+            .scan_par(&lines)
+            .into_iter()
+            .map(|(i, h)| (i, h.score))
+            .collect();
+        let cached: Vec<(usize, i32)> = m
+            .scan_par_with_cache(&lines, &cache)
+            .into_iter()
+            .map(|(i, h)| (i, h.score))
+            .collect();
+        assert_eq!(serial.len(), cached.len());
+        assert_eq!(serial, cached);
+
+        // Now run a *refinement* and confirm we still get the right
+        // answer (but coming from a partially-cached path).
+        let m2 = Matcher::new("foob", MatcherOptions::default());
+        let serial2: Vec<(usize, i32)> = m2
+            .scan_par(&lines)
+            .into_iter()
+            .map(|(i, h)| (i, h.score))
+            .collect();
+        let cached2: Vec<(usize, i32)> = m2
+            .scan_par_with_cache(&lines, &cache)
+            .into_iter()
+            .map(|(i, h)| (i, h.score))
+            .collect();
+        assert_eq!(serial2, cached2);
     }
 
     #[test]

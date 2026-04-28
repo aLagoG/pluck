@@ -16,6 +16,7 @@
 
 pub mod algo;
 pub mod chars;
+pub mod chunk_cache;
 pub mod matcher;
 pub mod normalize;
 pub mod pattern;
@@ -28,6 +29,7 @@ pub use algo::{
     prefix_match, suffix_match, MatchFn, MatchResult,
 };
 pub use chars::Chars;
+pub use chunk_cache::{ChunkBitmap, ChunkCache, CHUNK_SIZE};
 pub use matcher::{Matcher, MatcherOptions};
 pub use pattern::{
     CaseMode, FuzzyAlgo, Pattern, PatternMatch, PatternOptions, Term, TermSet, TermType,

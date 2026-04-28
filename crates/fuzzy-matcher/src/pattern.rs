@@ -225,6 +225,48 @@ impl Pattern {
         !t.inv && matches!(t.typ, TermType::Fuzzy)
     }
 
+    /// Build the chunk-cache key for this pattern, or `None` if the
+    /// pattern can't be safely cached. Mirrors fzf's `buildCacheKey`:
+    /// only single non-inverted Fuzzy/Exact terms in extended mode (or
+    /// the whole text in non-extended mode) are eligible — inverted or
+    /// OR-joined terms produce result sets that aren't strict subsets
+    /// of any superquery, so they break the refinement invariant.
+    pub fn cache_key(&self) -> Option<String> {
+        if !self.extended {
+            if self.text.is_empty() {
+                return None;
+            }
+            return Some(self.text.clone());
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for set in &self.term_sets {
+            // Only single-term AND-sets are cacheable: an OR with two
+            // alternatives can't be reduced to one cached bitmap.
+            if set.len() != 1 {
+                return None;
+            }
+            let t = &set[0];
+            if t.inv {
+                return None;
+            }
+            let want = if self.fuzzy {
+                TermType::Fuzzy
+            } else {
+                TermType::Exact
+            };
+            if t.typ != want {
+                return None;
+            }
+            parts.push(t.text.iter().collect());
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        // Join with TAB so e.g. "foo\tbar" can never collide with the
+        // legal query "foo bar" (TAB is rare in real queries).
+        Some(parts.join("\t"))
+    }
+
     /// Match the pattern against one input. Returns `None` for no match.
     pub fn match_against(
         &self,

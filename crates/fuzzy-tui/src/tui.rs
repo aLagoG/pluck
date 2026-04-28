@@ -31,8 +31,8 @@ use crossterm::{
 };
 
 use fuzzy_matcher::{
-    default_tiebreaks_for_scheme, sort_key, Matcher, MatcherOptions, PatternMatch, Scheme,
-    Tiebreak,
+    default_tiebreaks_for_scheme, sort_key, ChunkCache, Matcher, MatcherOptions, PatternMatch,
+    Scheme, Tiebreak,
 };
 
 const DEFAULT_HEIGHT: u16 = 20;
@@ -315,6 +315,10 @@ struct State {
     /// Per-line decoration runs. Empty when --ansi is off.
     decorations: Vec<Vec<(usize, String)>>,
     matcher: Matcher,
+    /// Refinement bitmap cache. One per session — cleared if `inputs`
+    /// is ever re-seated (we don't currently support that, but the
+    /// API is set up for it).
+    cache: ChunkCache,
     tiebreaks: Vec<Tiebreak>,
     query: String,
     /// Cached match results, sorted, freshest scan.
@@ -367,6 +371,7 @@ impl State {
             originals: Vec::new(),
             decorations: Vec::new(),
             matcher,
+            cache: ChunkCache::new(),
             tiebreaks,
             query: String::new(),
             hits: Vec::new(),
@@ -493,11 +498,18 @@ impl State {
     }
 
     fn refresh_hits(&mut self) {
-        let mut hits = Vec::new();
-        for (idx, line) in self.inputs.iter().enumerate() {
-            let Some(m) = self.matcher.match_str(line) else { continue };
-            hits.push((sort_key_for(&m, line, &self.tiebreaks, idx), m, idx));
-        }
+        // Parallel scan with the per-session refinement cache. As the
+        // user types, every keystroke that adds a character makes the
+        // new query a refinement of the prior one — the cached bitmap
+        // tells us which items still need scoring.
+        let raw = self.matcher.scan_par_with_cache(&self.inputs, &self.cache);
+        let mut hits: Vec<_> = raw
+            .into_iter()
+            .map(|(idx, m)| {
+                let line = &self.inputs[idx];
+                (sort_key_for(&m, line, &self.tiebreaks, idx), m, idx)
+            })
+            .collect();
         hits.sort_by(|a, b| a.0.cmp(&b.0));
         self.hits = hits
             .into_iter()
