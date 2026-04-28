@@ -267,11 +267,8 @@ pub fn fuzzy_match_v2(
         return (MatchResult::NONE, None);
     }
 
-    // Long-pattern fallback: V2 needs N*M of i16 working memory and we
-    // also want to keep scores in i16. Mirror upstream's threshold.
-    let slab_capacity = slab.as_ref().map(|s| s.i16.len()).unwrap_or(usize::MAX);
-    if (m > MAX_PATTERN_LEN) || n_full.saturating_mul(m) > slab_capacity {
-        // Drop the slab borrow before recursing so the borrow checker is happy.
+    // Long-pattern fallback: V2 needs N*M of i16 working memory.
+    if m > MAX_PATTERN_LEN {
         return fuzzy_match_v1(
             scoring,
             case_sensitive,
@@ -291,14 +288,64 @@ pub fn fuzzy_match_v2(
     };
     let n = max_idx - min_idx;
 
-    // We allocate fresh per-call. Slab reuse is a follow-up.
-    let _ = slab; // silence unused for now
-    let mut h0 = vec![0i16; n];
-    let mut c0 = vec![0i16; n];
-    let mut b = vec![0i16; n];
-    let mut f = vec![0i32; m];
-    let mut t = vec![char::from(0); n];
-    input.copy_runes(&mut t, min_idx);
+    // Pre-allocate every buffer V2 might touch — including Phase 3's
+    // h/c, sized to the worst-case n*m. Doing this here means we can
+    // hand out independent &mut field borrows without juggling the
+    // slab borrow itself across phases.
+    let mut owned_h0;
+    let mut owned_c0;
+    let mut owned_b;
+    let mut owned_f;
+    let mut owned_t;
+    let mut owned_h;
+    let mut owned_c;
+    let (h0, c0, b, f, t, h_full, c_full): (
+        &mut [i16],
+        &mut [i16],
+        &mut [i16],
+        &mut [i32],
+        &mut [u32],
+        &mut [i16],
+        &mut [i16],
+    ) = match slab {
+        Some(slab) => {
+            slab.ensure_v2(n, m, n * m);
+            (
+                &mut slab.h0[..n],
+                &mut slab.c0[..n],
+                &mut slab.b[..n],
+                &mut slab.f[..m],
+                &mut slab.t[..n],
+                &mut slab.h[..n * m],
+                &mut slab.c[..n * m],
+            )
+        }
+        None => {
+            owned_h0 = vec![0i16; n];
+            owned_c0 = vec![0i16; n];
+            owned_b = vec![0i16; n];
+            owned_f = vec![0i32; m];
+            owned_t = vec![0u32; n];
+            owned_h = vec![0i16; n * m];
+            owned_c = vec![0i16; n * m];
+            (
+                &mut owned_h0[..],
+                &mut owned_c0[..],
+                &mut owned_b[..],
+                &mut owned_f[..],
+                &mut owned_t[..],
+                &mut owned_h[..],
+                &mut owned_c[..],
+            )
+        }
+    };
+
+    // Copy the windowed input into `t` as raw codepoints. Pull
+    // directly from the `Chars` storage to avoid an intermediate
+    // `Vec<char>` allocation that would defeat the slab reuse.
+    for (off, slot) in t.iter_mut().enumerate() {
+        *slot = input.get(min_idx + off) as u32;
+    }
 
     // Phase 2: per-position bonus + first occurrences of each pattern char.
     let mut max_score: i16 = 0;
@@ -312,17 +359,18 @@ pub fn fuzzy_match_v2(
     let mut in_gap = false;
 
     for off in 0..n {
-        let raw = t[off];
+        let raw_u32 = t[off];
+        let raw = char::from_u32(raw_u32).unwrap_or('\u{FFFD}');
         let class = scoring.char_class_of(raw);
         let ch = {
             let mut c = raw;
             if !case_sensitive && class == CharClass::Upper {
                 c = to_lower(c);
             }
-            if normalize && (raw as u32) > 127 {
+            if normalize && raw_u32 > 127 {
                 c = normalize_rune(c);
             }
-            t[off] = c;
+            t[off] = c as u32;
             c
         };
         let bonus = scoring.bonus_matrix(prev_class, class);
@@ -382,8 +430,11 @@ pub fn fuzzy_match_v2(
     // Phase 3: build the H/C matrices for rows 1..M.
     let f0 = f[0] as usize;
     let width = last_idx - f0 + 1;
-    let mut h = vec![0i16; width * m];
-    let mut c = vec![0i16; width * m];
+    // Slice from the pre-allocated worst-case storage. The buffers
+    // were freshly zeroed by `ensure_v2`, so we don't need to clear
+    // them again.
+    let h = &mut h_full[..width * m];
+    let c = &mut c_full[..width * m];
     h[..width].copy_from_slice(&h0[f0..=last_idx]);
     c[..width].copy_from_slice(&c0[f0..=last_idx]);
 
@@ -403,7 +454,7 @@ pub fn fuzzy_match_v2(
 
         for col_off in 0..(last_idx + 1 - f_row) {
             let col = f_row + col_off;
-            let ch = t[col];
+            let ch = char::from_u32(t[col]).unwrap_or('\u{FFFD}');
             let mut s1: i16 = 0;
             let mut consecutive_count: i16 = 0;
             let s2 = if in_gap {
