@@ -176,7 +176,7 @@ fn main() -> ExitCode {
         },
         scheme: cli.scheme.into(),
     };
-    let mut matcher = Matcher::new(query, opts);
+    let matcher = Matcher::new(query, opts);
 
     // Pick the tiebreak chain: explicit `--tiebreak` overrides the
     // scheme default.
@@ -186,66 +186,73 @@ fn main() -> ExitCode {
         cli.tiebreak.iter().copied().map(Into::into).collect()
     };
 
-    let stdin = io::stdin();
+    // Slurp stdin so we can hand the full slice to the parallel
+    // matcher. This trades latency-to-first-result for throughput; for
+    // a non-interactive `--filter` that's the right call.
+    let lines = match read_all_lines(io::stdin().lock()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fuzzy-tui: failed reading stdin: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let no_sort = cli.no_sort;
 
+    let raw_hits = matcher.scan_par(&lines);
+    // Build emission records with sort keys.
     struct Hit {
         key: Vec<u16>,
         score: i32,
         line: String,
         positions: Option<Vec<usize>>,
     }
+    let mut hits: Vec<Hit> = raw_hits
+        .into_iter()
+        .map(|(idx, m)| {
+            let line = lines[idx].clone();
+            let mut key = sort_key(m.score, &m, &line, &tiebreaks);
+            key.push(((idx as u32) >> 16) as u16);
+            key.push(((idx as u32) & 0xFFFF) as u16);
+            Hit {
+                key,
+                score: m.score,
+                line,
+                positions: m.positions,
+            }
+        })
+        .collect();
 
-    let emit = |out: &mut dyn Write, hit: &Hit| {
+    if !no_sort {
+        hits.sort_by(|a, b| a.key.cmp(&b.key));
+    }
+
+    for hit in &hits {
         if cli.show_score {
             let _ = write!(out, "{}\t", hit.score);
         }
         match (highlight, hit.positions.as_ref()) {
             (true, Some(p)) if !p.is_empty() => {
-                let _ = write_highlighted(out, &hit.line, p);
+                let _ = write_highlighted(&mut out, &hit.line, p);
             }
             _ => {
                 let _ = out.write_all(hit.line.as_bytes());
             }
         }
         let _ = out.write_all(b"\n");
-    };
-
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut input_index: u32 = 0;
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let Some(m) = matcher.match_str(&line) else {
-            input_index = input_index.wrapping_add(1);
-            continue;
-        };
-        let mut key = sort_key(m.score, &m, &line, &tiebreaks);
-        key.push((input_index >> 16) as u16);
-        key.push((input_index & 0xFFFF) as u16);
-        let hit = Hit {
-            key,
-            score: m.score,
-            line,
-            positions: m.positions,
-        };
-        if no_sort {
-            emit(&mut out, &hit);
-        } else {
-            hits.push(hit);
-        }
-        input_index = input_index.wrapping_add(1);
-    }
-
-    if !no_sort {
-        hits.sort_by(|a, b| a.key.cmp(&b.key));
-        for hit in &hits {
-            emit(&mut out, hit);
-        }
     }
 
     ExitCode::SUCCESS
+}
+
+fn read_all_lines<R: BufRead>(reader: R) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for line in reader.lines() {
+        out.push(line?);
+    }
+    Ok(out)
 }
 
 fn run_interactive(cli: &Cli) -> ExitCode {

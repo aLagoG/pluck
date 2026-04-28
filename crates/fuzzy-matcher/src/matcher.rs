@@ -116,6 +116,32 @@ impl Matcher {
         }
         hits
     }
+
+    /// Parallel scan over `inputs`. Each rayon worker clones the
+    /// matcher once (cheap — pattern, scoring, and a fresh slab) and
+    /// reuses it for the rest of its work-stealing chunk.
+    ///
+    /// Returns `(input_index, PatternMatch)` pairs in *no particular
+    /// order*. The caller is expected to compute its own sort keys.
+    pub fn scan_par<I>(&self, inputs: &[I]) -> Vec<(usize, crate::pattern::PatternMatch)>
+    where
+        I: AsRef<str> + Sync,
+    {
+        use rayon::prelude::*;
+        let mut hits: Vec<(usize, crate::pattern::PatternMatch)> = inputs
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || self.clone(),
+                |worker, (idx, item)| worker.match_str(item.as_ref()).map(|m| (idx, m)),
+            )
+            .filter_map(|x| x)
+            .collect();
+        // par-collect doesn't preserve order; sort by index so callers
+        // that pass `--no-sort` see results in input order.
+        hits.sort_by_key(|(idx, _)| *idx);
+        hits
+    }
 }
 
 #[cfg(test)]
@@ -148,5 +174,32 @@ mod tests {
         let lines = vec!["foo", "bar", "baz"];
         let hits = m.match_many(lines);
         assert_eq!(hits.len(), 3);
+    }
+
+    #[test]
+    fn scan_par_matches_serial() {
+        // 5,000 lines is enough to cross rayon's split threshold while
+        // still finishing quickly in CI.
+        let lines: Vec<String> = (0..5000)
+            .map(|i| format!("item-{:04}-foo-bar-baz-qux", i))
+            .collect();
+        let mut serial = Matcher::new("ifb", MatcherOptions::default());
+        let parallel = Matcher::new("ifb", MatcherOptions::default());
+
+        let mut want: Vec<(usize, i32)> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| serial.match_str(l).map(|m| (i, m.score)))
+            .collect();
+        let mut got: Vec<(usize, i32)> = parallel
+            .scan_par(&lines)
+            .into_iter()
+            .map(|(i, m)| (i, m.score))
+            .collect();
+
+        want.sort();
+        got.sort();
+        assert_eq!(want, got);
+        assert!(!want.is_empty());
     }
 }
