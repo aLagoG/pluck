@@ -8,7 +8,58 @@
 //! Each criterion produces a `u16`, smaller-is-better, so we can compose
 //! them into a single tuple comparison.
 
+use std::collections::BinaryHeap;
+
 use crate::pattern::PatternMatch;
+
+/// Keep the `k` items with the smallest sort keys, returning them
+/// already sorted ascending. O(n log k) instead of the O(n log n) of
+/// a full sort — useful when only a small page is visible (e.g. the
+/// TUI's first 20 rows of a 100k-item scan).
+///
+/// `key_fn` is called once per item; the caller chooses what makes
+/// sense as the sort key (typically `Vec<u16>` from [`sort_key`]).
+pub fn top_k_by<T, K, F>(items: Vec<T>, k: usize, key_fn: F) -> Vec<T>
+where
+    K: Ord,
+    F: Fn(&T) -> K,
+{
+    if items.len() <= k {
+        // Falling back to a full sort is cheaper than the heap
+        // overhead when the input is already small.
+        let mut keyed: Vec<(K, T)> = items.into_iter().map(|t| (key_fn(&t), t)).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        return keyed.into_iter().map(|(_, t)| t).collect();
+    }
+    // We can't use BinaryHeap<(K, T)> directly because `into_sorted_vec`
+    // requires `T: Ord` too. Wrap each entry in a newtype that compares
+    // on K only — the heap stays a max-heap of K so pushing past `k`
+    // and popping gives us the k smallest by K.
+    struct Entry<K: Ord, T>(K, T);
+    impl<K: Ord, T> PartialEq for Entry<K, T> {
+        fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+    }
+    impl<K: Ord, T> Eq for Entry<K, T> {}
+    impl<K: Ord, T> PartialOrd for Entry<K, T> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl<K: Ord, T> Ord for Entry<K, T> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.0.cmp(&other.0) }
+    }
+    let mut heap: BinaryHeap<Entry<K, T>> = BinaryHeap::with_capacity(k + 1);
+    for item in items {
+        let entry = Entry(key_fn(&item), item);
+        heap.push(entry);
+        if heap.len() > k {
+            heap.pop();
+        }
+    }
+    let mut drained: Vec<Entry<K, T>> = heap.into_iter().collect();
+    drained.sort_by(|a, b| a.0.cmp(&b.0));
+    drained.into_iter().map(|Entry(_, t)| t).collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tiebreak {
@@ -202,6 +253,20 @@ mod tests {
         let b = sort_key(50, &pm(50, &[(14, 17)]), q, &[Tiebreak::Pathname]);
         // Both have distance 4 from the last delimiter.
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn top_k_by_keeps_smallest() {
+        let v: Vec<i32> = (0..1000).rev().collect(); // 999..=0
+        let top10 = super::top_k_by(v, 10, |x| *x);
+        assert_eq!(top10, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn top_k_by_handles_small_input() {
+        let v = vec![3, 1, 2];
+        // Asking for 100 of 3 → just full-sort fallback.
+        assert_eq!(super::top_k_by(v.clone(), 100, |x| *x), vec![1, 2, 3]);
     }
 
     #[test]

@@ -37,8 +37,8 @@ use crossterm::{
 };
 
 use fuzzy_matcher::{
-    default_tiebreaks_for_scheme, select_fields, sort_key, tokenize, ChunkCache, Delimiter,
-    Matcher, MatcherOptions, PatternMatch, Range, Scheme, Tiebreak,
+    default_tiebreaks_for_scheme, select_fields, sort_key, tokenize, top_k_by, ChunkCache,
+    Delimiter, Matcher, MatcherOptions, PatternMatch, Range, Scheme, Tiebreak,
 };
 
 const DEFAULT_HEIGHT: u16 = 20;
@@ -1080,23 +1080,43 @@ impl State {
                 .collect();
         } else {
             let raw = self.matcher.scan_par_with_cache(&self.inputs, &self.cache);
-            let mut hits: Vec<_> = raw
-                .into_iter()
-                .map(|(idx, m)| {
-                    let line = &self.inputs[idx];
-                    (sort_key_for(&m, line, &self.tiebreaks, idx), m, idx)
-                })
-                .collect();
-            if !self.sort_disabled {
+            // For large match lists, use a top-K heap instead of a full
+            // sort. K is generous (HIT_CAP = 5000) so users can still
+            // scroll well past the visible window. The user can still
+            // see *all* matches via --no-sort or by typing a more
+            // specific query.
+            const HIT_CAP: usize = 5000;
+            let raw_with_idx: Vec<(usize, PatternMatch)> = raw;
+            let need_top_k = !self.sort_disabled && raw_with_idx.len() > HIT_CAP;
+
+            self.hits = if self.sort_disabled {
+                raw_with_idx
+                    .into_iter()
+                    .map(|(idx, m)| Hit { line_idx: idx, positions: m.positions })
+                    .collect()
+            } else if need_top_k {
+                // Snapshot inputs + tiebreaks for the closure.
+                let inputs = &self.inputs;
+                let tiebreaks = &self.tiebreaks;
+                let top = top_k_by(raw_with_idx, HIT_CAP, |(idx, m)| {
+                    sort_key_for(m, &inputs[*idx], tiebreaks, *idx)
+                });
+                top.into_iter()
+                    .map(|(idx, m)| Hit { line_idx: idx, positions: m.positions })
+                    .collect()
+            } else {
+                let mut hits: Vec<_> = raw_with_idx
+                    .into_iter()
+                    .map(|(idx, m)| {
+                        let line = &self.inputs[idx];
+                        (sort_key_for(&m, line, &self.tiebreaks, idx), m, idx)
+                    })
+                    .collect();
                 hits.sort_by(|a, b| a.0.cmp(&b.0));
-            }
-            self.hits = hits
-                .into_iter()
-                .map(|(_, m, idx)| Hit {
-                    line_idx: idx,
-                    positions: m.positions,
-                })
-                .collect();
+                hits.into_iter()
+                    .map(|(_, m, idx)| Hit { line_idx: idx, positions: m.positions })
+                    .collect()
+            };
         }
 
         // Re-anchor the cursor on the tracked item if it survived

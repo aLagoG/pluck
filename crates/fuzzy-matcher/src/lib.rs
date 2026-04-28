@@ -37,5 +37,5 @@ pub use pattern::{
 };
 pub use score::{Scheme, Scoring};
 pub use slab::Slab;
-pub use tiebreak::{default_tiebreaks_for_scheme, sort_key, Tiebreak};
+pub use tiebreak::{default_tiebreaks_for_scheme, sort_key, top_k_by, Tiebreak};
 pub use tokenizer::{parse_range, parse_ranges, select_fields, tokenize, Delimiter, Range, Token};
