@@ -246,6 +246,18 @@ struct Cli {
     /// or a fixed column/row count like `30`.
     #[arg(long, default_value = "right:50%")]
     preview_window: String,
+
+    /// Reverse input order (`history | fuzzy-tui --tac` shows most-
+    /// recent first).
+    #[arg(long)]
+    tac: bool,
+
+    /// Synchronously read all input before starting the UI / scoring.
+    /// We already do this — the flag is accepted for fzf
+    /// compatibility and as a forward-compatible no-op once streaming
+    /// input lands.
+    #[arg(long)]
+    sync: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -409,7 +421,7 @@ fn main() -> ExitCode {
     // matcher. This trades latency-to-first-result for throughput; for
     // a non-interactive `--filter` that's the right call.
     let stdin = io::stdin();
-    let lines = if cli.read0 {
+    let mut lines = if cli.read0 {
         match read_all_records(stdin.lock(), b'\0') {
             Ok(v) => v,
             Err(e) => {
@@ -426,6 +438,9 @@ fn main() -> ExitCode {
             }
         }
     };
+    if cli.tac {
+        lines.reverse();
+    }
     let separator: u8 = if cli.print0 { b'\0' } else { b'\n' };
 
     let stdout = io::stdout();
@@ -671,13 +686,16 @@ fn run_interactive(cli: &Cli) -> ExitCode {
         nth,
     };
 
-    let inputs = match tui::read_stdin_records(cli.read0) {
+    let mut inputs = match tui::read_stdin_records(cli.read0) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("fuzzy-tui: failed to read stdin: {e}");
             return ExitCode::from(2);
         }
     };
+    if cli.tac {
+        inputs.reverse();
+    }
     let separator: u8 = if cli.print0 { b'\0' } else { b'\n' };
     let initial_query = cli.query.clone().unwrap_or_default();
 
