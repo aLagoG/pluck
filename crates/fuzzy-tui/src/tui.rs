@@ -37,6 +37,17 @@ use fuzzy_matcher::{
 
 const DEFAULT_HEIGHT: u16 = 20;
 
+/// How the status line is rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoMode {
+    /// Status on its own row (default).
+    Default,
+    /// Append `<matched>/<total>` after the prompt + query.
+    Inline,
+    /// No status displayed.
+    Hidden,
+}
+
 /// Visual accents used by the TUI. Mirrors fzf's `--color` token set,
 /// trimmed to the ones we currently render.
 #[derive(Debug, Clone, Copy)]
@@ -180,6 +191,8 @@ pub struct InteractiveOptions {
     /// Treat input lines as containing ANSI SGR sequences: strip for
     /// matching, replay for display.
     pub ansi: bool,
+    /// Status line placement.
+    pub info: InfoMode,
 }
 
 impl Default for InteractiveOptions {
@@ -196,6 +209,7 @@ impl Default for InteractiveOptions {
             cycle: false,
             theme: Theme::DARK,
             ansi: false,
+            info: InfoMode::Default,
         }
     }
 }
@@ -248,6 +262,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.height = height;
     state.cycle = opts.cycle;
     state.theme = opts.theme;
+    state.info = opts.info;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -323,6 +338,8 @@ struct State {
     cycle: bool,
     /// Visual theme.
     theme: Theme,
+    /// Status line placement.
+    info: InfoMode,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
 }
@@ -362,6 +379,7 @@ impl State {
             height: DEFAULT_HEIGHT,
             cycle: false,
             theme: Theme::DARK,
+            info: InfoMode::Default,
             cursor_pos: 0,
         };
         s.refresh_hits();
@@ -670,29 +688,36 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     let total = state.inputs.len();
     let matched = state.hits.len();
 
-    // Reserve rows: 1 for prompt, 1 for status, header_lines.len() for header.
+    // Reserve rows: 1 for prompt, 1 for status if visible, header_lines.len()
+    // for header.
     let header_rows = state.header_lines.len();
+    let status_visible = matches!(state.info, InfoMode::Default);
+    let status_rows = if status_visible { 1 } else { 0 };
     let list_rows = (state.height as usize)
-        .saturating_sub(2)
+        .saturating_sub(1) // prompt
+        .saturating_sub(status_rows)
         .saturating_sub(header_rows);
 
-    // Slot row indices within the pane (0..state.height).
+    // Slot row indices within the pane (0..state.height). When the
+    // status is hidden we leave its slot at u16::MAX as a sentinel —
+    // render skips the row entirely.
     let (list_start, status_row, prompt_row, header_start) = if state.reverse {
-        // prompt | status | header | list
-        (
-            (2 + header_rows) as u16,
-            1u16,
-            0u16,
-            2u16,
-        )
+        let mut row = 0u16;
+        let prompt_row = row; row += 1;
+        let status_row = if status_visible { let r = row; row += 1; r } else { u16::MAX };
+        let header_start = row; row += header_rows as u16;
+        let list_start = row;
+        (list_start, status_row, prompt_row, header_start)
     } else {
-        // list | header | status | prompt
-        (
-            0u16,
-            (list_rows + header_rows) as u16,
-            (list_rows + header_rows + 1) as u16,
-            list_rows as u16,
-        )
+        let list_start = 0u16;
+        let header_start = list_rows as u16;
+        let status_row = if status_visible {
+            (list_rows + header_rows) as u16
+        } else {
+            u16::MAX
+        };
+        let prompt_row = (list_rows + header_rows + status_rows) as u16;
+        (list_start, status_row, prompt_row, header_start)
     };
 
     let first = if state.cursor >= list_rows {
@@ -758,17 +783,21 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
         out.queue(ResetColor)?;
     }
 
-    // Status line.
-    out.queue(cursor::MoveTo(0, top + status_row))?;
-    out.queue(Clear(ClearType::CurrentLine))?;
-    out.queue(SetForegroundColor(state.theme.info))?;
+    // Status line — skip when hidden; rendered inline at the prompt
+    // when InfoMode::Inline.
     let mark_suffix = if state.multi && !state.marks.is_empty() {
         format!(" ({} marked)", state.marks.len())
     } else {
         String::new()
     };
-    out.queue(Print(format!("  {}/{}{}", matched, total, mark_suffix)))?;
-    out.queue(ResetColor)?;
+    let status_text = format!("{}/{}{}", matched, total, mark_suffix);
+    if status_row != u16::MAX {
+        out.queue(cursor::MoveTo(0, top + status_row))?;
+        out.queue(Clear(ClearType::CurrentLine))?;
+        out.queue(SetForegroundColor(state.theme.info))?;
+        out.queue(Print(format!("  {status_text}")))?;
+        out.queue(ResetColor)?;
+    }
 
     // Prompt.
     out.queue(cursor::MoveTo(0, top + prompt_row))?;
@@ -777,6 +806,13 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     out.queue(Print(&state.prompt))?;
     out.queue(ResetColor)?;
     out.queue(Print(&state.query))?;
+    // InfoMode::Inline appends the count after the query.
+    if matches!(state.info, InfoMode::Inline) {
+        out.queue(Print("  "))?;
+        out.queue(SetForegroundColor(state.theme.info))?;
+        out.queue(Print(&status_text))?;
+        out.queue(ResetColor)?;
+    }
     // Park the terminal cursor at the logical cursor position. Naive
     // column math: prompt + cursor_pos runes. Wide chars and full-width
     // glyphs aren't accounted for yet — fine for ASCII queries.

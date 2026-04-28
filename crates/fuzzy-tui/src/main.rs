@@ -140,6 +140,31 @@ struct Cli {
     /// streams stay coloured).
     #[arg(long)]
     ansi: bool,
+
+    /// Status line placement.
+    #[arg(long, value_enum, default_value_t = InfoArg::Default)]
+    info: InfoArg,
+
+    /// Shortcut for `--info hidden`.
+    #[arg(long)]
+    no_info: bool,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum InfoArg {
+    Default,
+    Inline,
+    Hidden,
+}
+
+impl From<InfoArg> for tui::InfoMode {
+    fn from(i: InfoArg) -> Self {
+        match i {
+            InfoArg::Default => tui::InfoMode::Default,
+            InfoArg::Inline => tui::InfoMode::Inline,
+            InfoArg::Hidden => tui::InfoMode::Hidden,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -417,6 +442,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             cycle: cli.cycle,
             theme: parse_theme(cli.color.as_deref()),
             ansi: cli.ansi,
+            info: if cli.no_info { tui::InfoMode::Hidden } else { cli.info.into() },
         },
     );
     match outcome {
