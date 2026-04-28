@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 
 use fuzzy_matcher::{
-    default_tiebreaks_for_scheme, sort_key, CaseMode, FuzzyAlgo, Matcher, MatcherOptions,
-    PatternOptions, Scheme, Tiebreak,
+    default_tiebreaks_for_scheme, parse_ranges, sort_key, CaseMode, Delimiter, FuzzyAlgo, Matcher,
+    MatcherOptions, PatternOptions, Range, Scheme, Tiebreak,
 };
 
 /// fzf-compatible fuzzy finder.
@@ -148,6 +148,18 @@ struct Cli {
     /// Shortcut for `--info hidden`.
     #[arg(long)]
     no_info: bool,
+
+    /// Field delimiter (string or regex). Default is awk-style
+    /// whitespace runs.
+    #[arg(short = 'd', long)]
+    delimiter: Option<String>,
+
+    /// Comma-separated 1-based field selection (`--nth 2`, `--nth 2..`,
+    /// `--nth -2..`, `--nth 2..3,5`). Negative indices count from the
+    /// end. When set, the matcher scores against the joined fields
+    /// rather than the whole line.
+    #[arg(short = 'n', long)]
+    nth: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -255,6 +267,13 @@ fn main() -> ExitCode {
         stdout_is_tty && !query.is_empty()
     };
 
+    let (delimiter, nth) = match parse_field_options(&cli) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fuzzy-tui: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = MatcherOptions {
         pattern: PatternOptions {
             fuzzy: !cli.exact,
@@ -266,6 +285,8 @@ fn main() -> ExitCode {
             with_pos: highlight,
         },
         scheme: cli.scheme.into(),
+        delimiter,
+        nth,
     };
     let matcher = Matcher::new(query, opts);
 
@@ -383,6 +404,20 @@ fn read_all_records<R: BufRead>(mut reader: R, sep: u8) -> io::Result<Vec<String
     Ok(out)
 }
 
+/// Derive (Delimiter, Vec<Range>) from the CLI flags, exiting 2 with
+/// a clear message on parse failure.
+fn parse_field_options(cli: &Cli) -> Result<(Delimiter, Vec<Range>), String> {
+    let delimiter = match cli.delimiter.as_deref() {
+        Some(s) => Delimiter::from_user(s)?,
+        None => Delimiter::default(),
+    };
+    let nth = match cli.nth.as_deref() {
+        Some(s) => parse_ranges(s)?,
+        None => Vec::new(),
+    };
+    Ok((delimiter, nth))
+}
+
 /// Build a `Cli` from process args, with the contents of
 /// `FUZZY_TUI_DEFAULT_OPTS` injected first so they act as defaults
 /// that real CLI flags can override.
@@ -468,6 +503,13 @@ mod cli_tests {
 }
 
 fn run_interactive(cli: &Cli) -> ExitCode {
+    let (delimiter, nth) = match parse_field_options(cli) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fuzzy-tui: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = MatcherOptions {
         pattern: PatternOptions {
             fuzzy: !cli.exact,
@@ -479,6 +521,8 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             with_pos: true,
         },
         scheme: cli.scheme.into(),
+        delimiter,
+        nth,
     };
 
     let inputs = match tui::read_stdin_records(cli.read0) {
@@ -493,7 +537,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
 
     // --select-1 / --exit-0 short-circuit before launching the TUI.
     if cli.select_1 || cli.exit_0 {
-        let probe = Matcher::new(&initial_query, opts);
+        let probe = Matcher::new(&initial_query, opts.clone());
         let hits = probe.scan_par(&inputs);
         if cli.exit_0 && hits.is_empty() {
             return ExitCode::SUCCESS;

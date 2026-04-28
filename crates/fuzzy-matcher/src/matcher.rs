@@ -10,13 +10,20 @@ use crate::chunk_cache::{ChunkBitmap, ChunkCache, CHUNK_SIZE};
 use crate::pattern::{Pattern, PatternMatch, PatternOptions};
 use crate::score::{Scheme, Scoring};
 use crate::slab::Slab;
+use crate::tokenizer::{select_fields, tokenize, Delimiter, Range};
 
 /// Configuration for a [`Matcher`]. Combines pattern parsing options
-/// with the scoring scheme.
-#[derive(Debug, Clone, Copy)]
+/// with the scoring scheme and (optional) field-selection state.
+#[derive(Debug, Clone)]
 pub struct MatcherOptions {
     pub pattern: PatternOptions,
     pub scheme: Scheme,
+    /// How input lines are split into fields. Only consulted when
+    /// `nth` is non-empty.
+    pub delimiter: Delimiter,
+    /// Field selection per `--nth`. Empty = match against the whole
+    /// line, no tokenization performed.
+    pub nth: Vec<Range>,
 }
 
 impl Default for MatcherOptions {
@@ -24,6 +31,8 @@ impl Default for MatcherOptions {
         Self {
             pattern: PatternOptions::default(),
             scheme: Scheme::Default,
+            delimiter: Delimiter::default(),
+            nth: Vec::new(),
         }
     }
 }
@@ -67,6 +76,8 @@ impl Matcher {
             opts: MatcherOptions {
                 pattern: PatternOptions::default(),
                 scheme,
+                delimiter: Delimiter::default(),
+                nth: Vec::new(),
             },
         }
     }
@@ -80,7 +91,7 @@ impl Matcher {
     }
 
     pub fn options(&self) -> MatcherOptions {
-        self.opts
+        self.opts.clone()
     }
 
     /// Re-parse the matcher with a new query string, reusing the
@@ -91,15 +102,41 @@ impl Matcher {
 
     /// Match the pattern against one input; returns `None` for no match.
     pub fn match_str(&mut self, input: &str) -> Option<PatternMatch> {
-        let chars = Chars::from_str(input);
-        self.pattern
-            .match_against(&self.scoring, &chars, Some(&mut self.slab))
+        if self.opts.nth.is_empty() {
+            let chars = Chars::from_str(input);
+            return self
+                .pattern
+                .match_against(&self.scoring, &chars, Some(&mut self.slab));
+        }
+        match_with_nth(
+            &self.pattern,
+            &self.scoring,
+            &mut self.slab,
+            &self.opts.delimiter,
+            &self.opts.nth,
+            input,
+        )
     }
 
     /// Match the pattern against pre-built [`Chars`].
     pub fn match_chars(&mut self, input: &Chars) -> Option<PatternMatch> {
-        self.pattern
-            .match_against(&self.scoring, input, Some(&mut self.slab))
+        if self.opts.nth.is_empty() {
+            return self
+                .pattern
+                .match_against(&self.scoring, input, Some(&mut self.slab));
+        }
+        // For nth-mode we need the original byte-string to retokenize,
+        // so re-flatten the Chars. Cost is acceptable since callers
+        // typically use match_str for stream input.
+        let s = input.to_string();
+        match_with_nth(
+            &self.pattern,
+            &self.scoring,
+            &mut self.slab,
+            &self.opts.delimiter,
+            &self.opts.nth,
+            &s,
+        )
     }
 
     /// Stream `inputs` through the matcher, returning the surviving
@@ -133,14 +170,14 @@ impl Matcher {
         use rayon::prelude::*;
         let pattern = &self.pattern;
         let scoring = &self.scoring;
+        let delimiter = &self.opts.delimiter;
+        let nth = &self.opts.nth;
         let mut hits: Vec<(usize, crate::pattern::PatternMatch)> = inputs
             .par_iter()
             .enumerate()
             .filter_map(|(idx, item)| {
-                let chars = crate::chars::Chars::from_str(item.as_ref());
                 with_thread_slab(|slab| {
-                    pattern
-                        .match_against(scoring, &chars, Some(slab))
+                    match_one(pattern, scoring, slab, delimiter, nth, item.as_ref())
                         .map(|m| (idx, m))
                 })
             })
@@ -165,6 +202,8 @@ impl Matcher {
 
         let pattern = &self.pattern;
         let scoring = &self.scoring;
+        let delimiter = &self.opts.delimiter;
+        let nth = &self.opts.nth;
         let key = pattern.cache_key();
 
         // Walk inputs in CHUNK_SIZE-sized slices and process each in
@@ -190,9 +229,8 @@ impl Matcher {
                             continue;
                         }
                     }
-                    let chars = Chars::from_str(item.as_ref());
                     let m = with_thread_slab(|slab| {
-                        pattern.match_against(scoring, &chars, Some(slab))
+                        match_one(pattern, scoring, slab, delimiter, nth, item.as_ref())
                     });
                     if let Some(m) = m {
                         local_bitmap.set(off);
@@ -209,6 +247,61 @@ impl Matcher {
         hits.sort_by_key(|(idx, _)| *idx);
         hits
     }
+}
+
+/// Single-call helper: dispatch to nth-aware matching when `nth` is
+/// non-empty, else match against the whole line.
+fn match_one(
+    pattern: &Pattern,
+    scoring: &Scoring,
+    slab: &mut Slab,
+    delimiter: &Delimiter,
+    nth: &[Range],
+    input: &str,
+) -> Option<PatternMatch> {
+    if nth.is_empty() {
+        let chars = Chars::from_str(input);
+        pattern.match_against(scoring, &chars, Some(slab))
+    } else {
+        match_with_nth(pattern, scoring, slab, delimiter, nth, input)
+    }
+}
+
+/// Run the matcher per selected field and return the first hit.
+/// Mirrors fzf's `pattern.iter` — first token to match wins, offsets
+/// get translated by the token's prefix length.
+fn match_with_nth(
+    pattern: &Pattern,
+    scoring: &Scoring,
+    slab: &mut Slab,
+    delimiter: &Delimiter,
+    nth: &[Range],
+    input: &str,
+) -> Option<PatternMatch> {
+    let tokens = tokenize(input, delimiter);
+    let parts = select_fields(&tokens, nth);
+    for part in parts {
+        let chars = Chars::from_str(&part.text);
+        if let Some(mut m) = pattern.match_against(scoring, &chars, Some(slab)) {
+            // Translate offsets and rune positions back into the
+            // *original* line. prefix_length is in bytes, but our
+            // tokenizer stores ASCII-safe offsets; for non-ASCII text
+            // the position is approximate (matches fzf's documented
+            // limitation for the path through Chars storage).
+            let prefix = part.prefix_length as i32;
+            for off in &mut m.offsets {
+                off.0 += prefix;
+                off.1 += prefix;
+            }
+            if let Some(pos) = m.positions.as_mut() {
+                for p in pos {
+                    *p += part.prefix_length;
+                }
+            }
+            return Some(m);
+        }
+    }
+    None
 }
 
 thread_local! {
