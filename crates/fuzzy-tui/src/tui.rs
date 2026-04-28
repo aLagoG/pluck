@@ -146,6 +146,8 @@ struct State {
     header_lines: Vec<String>,
     /// Reverse layout: prompt + header at the top, list below.
     reverse: bool,
+    /// Cursor position within the query, in **rune** units.
+    cursor_pos: usize,
 }
 
 #[derive(Clone)]
@@ -178,6 +180,7 @@ impl State {
             prompt: "> ".to_string(),
             header_lines: Vec::new(),
             reverse: false,
+            cursor_pos: 0,
         };
         s.refresh_hits();
         s
@@ -188,8 +191,105 @@ impl State {
             return;
         }
         self.query = q;
+        self.cursor_pos = self.query.chars().count();
         self.matcher.set_query(&self.query);
         self.refresh_hits();
+    }
+
+    /// Apply a closure that may mutate `query` + `cursor_pos`, then
+    /// re-parse + refresh hits if the query actually changed.
+    fn edit<F: FnOnce(&mut String, &mut usize)>(&mut self, f: F) {
+        let before = self.query.clone();
+        f(&mut self.query, &mut self.cursor_pos);
+        let len = self.query.chars().count();
+        if self.cursor_pos > len {
+            self.cursor_pos = len;
+        }
+        if self.query != before {
+            self.matcher.set_query(&self.query);
+            self.refresh_hits();
+        }
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        self.edit(|q, pos| {
+            let byte_pos = char_index_to_byte(q, *pos);
+            q.insert(byte_pos, ch);
+            *pos += 1;
+        });
+    }
+
+    fn delete_before(&mut self) {
+        self.edit(|q, pos| {
+            if *pos == 0 {
+                return;
+            }
+            let prev = *pos - 1;
+            let from = char_index_to_byte(q, prev);
+            let to = char_index_to_byte(q, *pos);
+            q.drain(from..to);
+            *pos = prev;
+        });
+    }
+
+    fn delete_after(&mut self) {
+        self.edit(|q, pos| {
+            let len = q.chars().count();
+            if *pos >= len {
+                return;
+            }
+            let from = char_index_to_byte(q, *pos);
+            let to = char_index_to_byte(q, *pos + 1);
+            q.drain(from..to);
+        });
+    }
+
+    fn delete_word_before(&mut self) {
+        self.edit(|q, pos| {
+            // Skip trailing whitespace, then characters, mirroring
+            // readline's Ctrl-W.
+            let mut p = *pos;
+            while p > 0 {
+                let prev = p - 1;
+                if !nth_char(q, prev).map_or(true, |c| c.is_whitespace()) {
+                    break;
+                }
+                p -= 1;
+            }
+            while p > 0 {
+                let prev = p - 1;
+                if nth_char(q, prev).map_or(true, |c| c.is_whitespace()) {
+                    break;
+                }
+                p -= 1;
+            }
+            let from = char_index_to_byte(q, p);
+            let to = char_index_to_byte(q, *pos);
+            q.drain(from..to);
+            *pos = p;
+        });
+    }
+
+    fn clear_query(&mut self) {
+        self.edit(|q, pos| {
+            q.clear();
+            *pos = 0;
+        });
+    }
+
+    fn move_cursor_in_query(&mut self, delta: i32) {
+        let len = self.query.chars().count() as i32;
+        let mut p = self.cursor_pos as i32 + delta;
+        p = p.clamp(0, len);
+        self.cursor_pos = p as usize;
+    }
+
+    fn cursor_to_start(&mut self) {
+        self.cursor_pos = 0;
+    }
+
+    fn cursor_to_end(&mut self) {
+        self.cursor_pos = self.query.chars().count();
     }
 
     fn refresh_hits(&mut self) {
@@ -262,6 +362,16 @@ impl State {
     }
 }
 
+/// Translate a rune index to a byte offset inside `s`. `pos` may equal
+/// `s.chars().count()` to mean "one past the end".
+fn char_index_to_byte(s: &str, pos: usize) -> usize {
+    s.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(s.len())
+}
+
+fn nth_char(s: &str, n: usize) -> Option<char> {
+    s.chars().nth(n)
+}
+
 fn sort_key_for(m: &PatternMatch, line: &str, tbs: &[Tiebreak], idx: usize) -> Vec<u16> {
     let mut k = sort_key(m.score, m, line, tbs);
     k.push(((idx as u32) >> 16) as u16);
@@ -278,8 +388,16 @@ fn handle_key(state: &mut State, key: KeyEvent) -> Action {
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match (key.code, ctrl) {
         (KeyCode::Esc, _) => Action::Cancel,
-        (KeyCode::Char('c'), true) | (KeyCode::Char('d'), true) | (KeyCode::Char('q'), true) => {
-            Action::Cancel
+        (KeyCode::Char('c'), true) | (KeyCode::Char('q'), true) => Action::Cancel,
+        (KeyCode::Char('d'), true) => {
+            // fzf-style: Ctrl-D deletes-forward when the query has
+            // content, cancels only on an empty query.
+            if state.query.is_empty() {
+                Action::Cancel
+            } else {
+                state.delete_after();
+                Action::Continue
+            }
         }
         (KeyCode::Enter, _) => Action::Accept,
         (KeyCode::Tab, _) => {
@@ -299,7 +417,6 @@ fn handle_key(state: &mut State, key: KeyEvent) -> Action {
             Action::Continue
         }
         (KeyCode::Up, _) | (KeyCode::Char('p'), true) | (KeyCode::Char('k'), true) => {
-            // Cursor near the top of the list goes "up" (smaller index).
             state.move_cursor(-1);
             Action::Continue
         }
@@ -307,33 +424,42 @@ fn handle_key(state: &mut State, key: KeyEvent) -> Action {
             state.move_cursor(1);
             Action::Continue
         }
-        (KeyCode::Backspace, _) => {
-            let mut q = state.query.clone();
-            q.pop();
-            state.set_query(q);
+        // Cursor movement within the query buffer.
+        (KeyCode::Left, _) | (KeyCode::Char('b'), true) => {
+            state.move_cursor_in_query(-1);
+            Action::Continue
+        }
+        (KeyCode::Right, _) | (KeyCode::Char('f'), true) => {
+            state.move_cursor_in_query(1);
+            Action::Continue
+        }
+        (KeyCode::Home, _) | (KeyCode::Char('a'), true) => {
+            state.cursor_to_start();
+            Action::Continue
+        }
+        (KeyCode::End, _) | (KeyCode::Char('e'), true) => {
+            state.cursor_to_end();
+            Action::Continue
+        }
+        // Edits.
+        (KeyCode::Backspace, _) | (KeyCode::Char('h'), true) => {
+            state.delete_before();
+            Action::Continue
+        }
+        (KeyCode::Delete, _) => {
+            state.delete_after();
             Action::Continue
         }
         (KeyCode::Char('w'), true) => {
-            // Delete previous word.
-            let mut q = state.query.clone();
-            while q.chars().last().map_or(false, |c| c.is_whitespace()) {
-                q.pop();
-            }
-            while q.chars().last().map_or(false, |c| !c.is_whitespace()) {
-                q.pop();
-            }
-            state.set_query(q);
+            state.delete_word_before();
             Action::Continue
         }
         (KeyCode::Char('u'), true) => {
-            state.set_query(String::new());
+            state.clear_query();
             Action::Continue
         }
         (KeyCode::Char(ch), false) => {
-            // Plain printable character — append to query.
-            let mut q = state.query.clone();
-            q.push(ch);
-            state.set_query(q);
+            state.insert_char(ch);
             Action::Continue
         }
         _ => Action::Continue,
@@ -428,6 +554,12 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     out.queue(Print(&state.prompt))?;
     out.queue(ResetColor)?;
     out.queue(Print(&state.query))?;
+    // Park the terminal cursor at the logical cursor position. Naive
+    // column math: prompt + cursor_pos runes. Wide chars and full-width
+    // glyphs aren't accounted for yet — fine for ASCII queries.
+    let prompt_cols = state.prompt.chars().count();
+    let cursor_col = prompt_cols + state.cursor_pos;
+    out.queue(cursor::MoveTo(cursor_col as u16, top + prompt_row))?;
     out.queue(cursor::Show)?;
     Ok(())
 }
