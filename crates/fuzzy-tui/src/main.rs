@@ -238,7 +238,7 @@ impl From<SchemeArg> for Scheme {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = parse_cli();
 
     if cli.filter.is_none() {
         return run_interactive(&cli);
@@ -381,6 +381,90 @@ fn read_all_records<R: BufRead>(mut reader: R, sep: u8) -> io::Result<Vec<String
         out.push(s);
     }
     Ok(out)
+}
+
+/// Build a `Cli` from process args, with the contents of
+/// `FUZZY_TUI_DEFAULT_OPTS` injected first so they act as defaults
+/// that real CLI flags can override.
+fn parse_cli() -> Cli {
+    let mut argv: Vec<String> = std::env::args().collect();
+    if let Ok(defaults) = std::env::var("FUZZY_TUI_DEFAULT_OPTS") {
+        let parsed = shell_split(&defaults);
+        // Insert after argv[0] so clap sees `<bin> <defaults...> <real args...>`.
+        // Real args come last, which means clap's "last wins" for
+        // single-value options does the right thing.
+        let mut new_argv = Vec::with_capacity(argv.len() + parsed.len());
+        new_argv.push(argv.remove(0));
+        new_argv.extend(parsed);
+        new_argv.extend(argv);
+        return Cli::parse_from(new_argv);
+    }
+    Cli::parse()
+}
+
+/// Split a string into shell-style words. Honours single + double
+/// quoting and backslash escapes; doesn't try to do variable expansion
+/// (matches fzf's behaviour for FZF_DEFAULT_OPTS).
+fn shell_split(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = s.chars().peekable();
+    let mut started = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !in_single => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    started = true;
+                }
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                started = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::shell_split;
+    #[test]
+    fn shell_split_basic() {
+        assert_eq!(shell_split("--foo bar --baz"), vec!["--foo", "bar", "--baz"]);
+        assert_eq!(shell_split(""), Vec::<String>::new());
+    }
+    #[test]
+    fn shell_split_quotes_and_escapes() {
+        assert_eq!(
+            shell_split(r#"--prompt "hello world" --header foo\ bar"#),
+            vec!["--prompt", "hello world", "--header", "foo bar"]
+        );
+        assert_eq!(
+            shell_split("'a b c' \"d e\""),
+            vec!["a b c", "d e"]
+        );
+    }
 }
 
 fn run_interactive(cli: &Cli) -> ExitCode {
