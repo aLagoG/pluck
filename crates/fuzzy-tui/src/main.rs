@@ -74,6 +74,14 @@ struct Cli {
     /// Force-disable ANSI highlighting even on a tty.
     #[arg(long, conflicts_with = "highlight")]
     no_highlight: bool,
+
+    /// Read NUL-delimited input lines instead of newline-delimited.
+    #[arg(long, alias = "read-null")]
+    read0: bool,
+
+    /// Write NUL-delimited output lines instead of newline-delimited.
+    #[arg(long, alias = "print-null")]
+    print0: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -189,13 +197,25 @@ fn main() -> ExitCode {
     // Slurp stdin so we can hand the full slice to the parallel
     // matcher. This trades latency-to-first-result for throughput; for
     // a non-interactive `--filter` that's the right call.
-    let lines = match read_all_lines(io::stdin().lock()) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("fuzzy-tui: failed reading stdin: {e}");
-            return ExitCode::from(2);
+    let stdin = io::stdin();
+    let lines = if cli.read0 {
+        match read_all_records(stdin.lock(), b'\0') {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fuzzy-tui: failed reading stdin: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        match read_all_lines(stdin.lock()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("fuzzy-tui: failed reading stdin: {e}");
+                return ExitCode::from(2);
+            }
         }
     };
+    let separator: u8 = if cli.print0 { b'\0' } else { b'\n' };
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -241,7 +261,7 @@ fn main() -> ExitCode {
                 let _ = out.write_all(hit.line.as_bytes());
             }
         }
-        let _ = out.write_all(b"\n");
+        let _ = out.write_all(&[separator]);
     }
 
     ExitCode::SUCCESS
@@ -251,6 +271,27 @@ fn read_all_lines<R: BufRead>(reader: R) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
     for line in reader.lines() {
         out.push(line?);
+    }
+    Ok(out)
+}
+
+/// Read records terminated by `sep`. Returns `String`s; non-UTF-8 input
+/// is rejected (matches what `read_all_lines` would do via `BufRead::lines`).
+fn read_all_records<R: BufRead>(mut reader: R, sep: u8) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(sep, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.last() == Some(&sep) {
+            buf.pop();
+        }
+        let s = String::from_utf8(std::mem::take(&mut buf))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        out.push(s);
     }
     Ok(out)
 }
