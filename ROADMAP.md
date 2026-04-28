@@ -13,28 +13,16 @@ commit history shows the gap closing.
 
 | Feature | Scope | What it is |
 |---|---|---|
-| ★ `--preview "CMD {}"` | XL | Side pane that runs `CMD` (with `{}` = cursor item) on every cursor move. The defining file-picker UX. Needs subprocess spawning with cancellation, viewport split, ANSI in the preview, refresh debouncing. |
-| ★ `--bind KEY:ACTION[,...]` | L | Custom key map. Requires designing an action vocabulary (`up`, `accept`, `toggle-sort`, `change-prompt`, `execute`, …) and a bind-spec parser. Replaces our hardcoded handler. |
 | ★ `--history FILE` | M | Persistent query history. File I/O, Ctrl-N/P to walk it (conflicts with our list-cursor binding — would need rebinding). |
-| `--expect KEY[,...]` | S–M | Accept on extra keys; print which key was pressed before the selection. Lets shells branch on what the user pressed. |
 
 ## Display / layout polish
 
-| Feature | Scope | What it is |
-|---|---|---|
-| ★ `--with-nth FIELDS` | M | Transform what's *shown* in the list (e.g. show only column 2). Different from `--nth` (which is match-only). Reuses our tokenizer + selector. |
-| ★ Terminal resize handling | S–M | We currently snapshot terminal size at startup. fzf re-renders on `SIGWINCH`. |
-| ★ Wide-char display widths | M | We count runes, not display columns. Emoji/CJK render two cells but we count one — cursor lands wrong. Pull in `unicode-width`, fix prompt + list rendering. |
-| `--margin` / `--padding` | S | Whitespace around the pane. |
-| `--border [STYLE]` | M | Draws a box around the pane (rounded, sharp, double, etc.). |
-| `--border-label TEXT` | S | Text overlaid on the top border. |
-| `--gap N` | S | Blank rows between items (visual breathing room). |
-| `--ellipsis STR` | S | Truncation marker for long lines. |
-| `--highlight-line` | S | Highlight the entire cursor row, not just the matched chars. |
-| `--no-bold`, `--no-unicode` | S | Pure-ASCII / non-bold rendering for boring terminals. |
-| Color tokens we don't have | M | We expose 6 tokens; fzf has ~30 (bg, gutter, label, separator, scrollbar, gap, query, disabled, fg+, bg+, hl+, …). |
-| Mouse support | M | Click to select, scroll wheel, etc. crossterm gives us the events; we ignore them. |
-| Tabstop expansion | S | `--tabstop N` controls how `\t` renders in the list. |
+All shipped. Remaining gap in this category: wide-char display widths
+are wired up for the prompt cursor only — list-line truncation already
+uses display columns, but per-rune highlight positions assume rune
+width = column width. Fine for ASCII; visible glitches if the matched
+runes inside a hit are wide. (Easy follow-up: track display-column
+positions in the matcher's output and remap.)
 
 ## Input sources
 
@@ -82,10 +70,23 @@ commit history shows the gap closing.
 | Streaming sort while scanning | M | We collect-then-sort. fzf's UI uses a heap so it can show top-N before the scan finishes. |
 | Skip ASCII-fast-path on V1 | S | Currently V1 uses `ascii_fuzzy_index` even when the match is guaranteed; small win. |
 
+## Async preview (carved out from --preview)
+
+The current `--preview` runs the shell command synchronously on every
+cursor move. That's fine for fast commands (`echo`, `head`, `cat` on
+small files) but stalls the UI between keystrokes for slow ones
+(`bat` on big files, network calls, etc.). Fix: spawn in a background
+thread + cancel-on-cursor-move + render whatever's been received so
+far. Medium scope, would also enable `--preview-throttle`.
+
 ## Recommended next steps
 
-- **Biggest user-facing gap:** `--preview`. The single feature people install fzf for.
-- **Next biggest:** `--bind` — gates a lot of subsequent features (`--history` only shines when you can rebind Ctrl-R).
-- **Ugliest correctness gap:** wide-char display widths (cursor lands wrong on CJK / emoji input).
-- **Highest leverage for adoption:** shell integration scripts (`--bash`/`--zsh`/`--fish`) — small effort, this is how most people install fzf into their daily flow.
-- **Cheapest follow-up to existing work:** `--with-nth` reuses everything from `--nth`.
+- **Highest leverage for adoption:** shell integration scripts
+  (`--bash`/`--zsh`/`--fish`) — small effort, this is how most people
+  install fzf into their daily flow.
+- **Most-asked remaining feature:** `--history` (interactive query
+  recall). Now that `--bind` exists, the wiring is mostly file I/O
+  plus a couple of new actions (`previous-history`, `next-history`).
+- **Polish:** async preview rewrite — see above.
+- **Cross-platform:** Windows support is the only major architectural
+  hole left.
