@@ -20,6 +20,8 @@
 use std::io::{self, BufRead, Read, Write};
 use std::time::Duration;
 
+use unicode_width::UnicodeWidthChar;
+
 use crate::ansi::Decorated;
 
 use crossterm::{
@@ -628,6 +630,22 @@ fn char_index_to_byte(s: &str, pos: usize) -> usize {
     s.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(s.len())
 }
 
+/// Display columns of `s` (sum of unicode widths). Treats control
+/// chars as zero-width — they shouldn't appear in our prompts but
+/// silently dropping them beats panicking on weird input.
+fn display_width(s: &str) -> usize {
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+/// Display columns of the first `rune_count` runes of `s`. Used to
+/// translate the in-query rune cursor into a terminal column.
+fn display_width_prefix(s: &str, rune_count: usize) -> usize {
+    s.chars()
+        .take(rune_count)
+        .map(|c| c.width().unwrap_or(0))
+        .sum()
+}
+
 fn nth_char(s: &str, n: usize) -> Option<char> {
     s.chars().nth(n)
 }
@@ -863,11 +881,12 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
         out.queue(Print(&status_text))?;
         out.queue(ResetColor)?;
     }
-    // Park the terminal cursor at the logical cursor position. Naive
-    // column math: prompt + cursor_pos runes. Wide chars and full-width
-    // glyphs aren't accounted for yet — fine for ASCII queries.
-    let prompt_cols = state.prompt.chars().count();
-    let cursor_col = prompt_cols + state.cursor_pos;
+    // Park the terminal cursor at the logical cursor position. We
+    // measure in display columns (via `unicode_width`) so wide chars
+    // — emoji, CJK — land the cursor where the user would expect.
+    let prompt_cols = display_width(&state.prompt);
+    let query_prefix_cols = display_width_prefix(&state.query, state.cursor_pos);
+    let cursor_col = prompt_cols + query_prefix_cols;
     out.queue(cursor::MoveTo(cursor_col as u16, top + prompt_row))?;
     out.queue(cursor::Show)?;
     Ok(())
