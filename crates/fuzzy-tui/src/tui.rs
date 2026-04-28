@@ -470,6 +470,11 @@ pub struct InteractiveOptions {
     /// loop drains it each tick and appends to the matcher's input
     /// list. `None` means "input is fully provided up front".
     pub input_rx: Option<std::sync::mpsc::Receiver<String>>,
+    /// `--disabled` initial state. Toggled at runtime by the
+    /// `enable-search` / `disable-search` / `toggle-search` actions.
+    pub search_disabled: bool,
+    /// `--no-sort` initial state. Toggled at runtime by `toggle-sort`.
+    pub sort_disabled: bool,
 }
 
 impl Default for InteractiveOptions {
@@ -506,6 +511,8 @@ impl Default for InteractiveOptions {
             preview_window: PreviewWindow::default(),
             history: Vec::new(),
             input_rx: None,
+            search_disabled: false,
+            sort_disabled: false,
         }
     }
 }
@@ -601,6 +608,8 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.preview_cmd = opts.preview_cmd;
     state.preview_window = opts.preview_window;
     state.history = opts.history;
+    state.search_disabled = opts.search_disabled;
+    state.sort_disabled = opts.sort_disabled;
     let input_rx = opts.input_rx;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
@@ -800,6 +809,13 @@ struct State {
     preview: AsyncPreview,
     /// Persistent query history (oldest first).
     history: Vec<String>,
+    /// Whether matching is currently active. Toggled by --disabled
+    /// and the enable/disable/toggle-search actions. When off, every
+    /// input is rendered with score 0 and no positions.
+    search_disabled: bool,
+    /// Whether sort by score is on. Toggled by --no-sort and the
+    /// `toggle-sort` action.
+    sort_disabled: bool,
     /// `Some(i)` while the user is browsing history (i indexes
     /// `history`); `None` when the live query is in effect.
     history_idx: Option<usize>,
@@ -881,6 +897,8 @@ impl State {
             history: Vec::new(),
             history_idx: None,
             history_buffer: String::new(),
+            search_disabled: false,
+            sort_disabled: false,
             cursor_pos: 0,
             last_list_view: ListView::default(),
         };
@@ -1033,6 +1051,14 @@ impl State {
     }
 
     fn refresh_hits(&mut self) {
+        if self.search_disabled {
+            // No filtering: every input becomes a hit in input order.
+            self.hits = (0..self.inputs.len())
+                .map(|i| Hit { line_idx: i, positions: None })
+                .collect();
+            self.cursor = self.cursor.min(self.hits.len().saturating_sub(1));
+            return;
+        }
         // Parallel scan with the per-session refinement cache. As the
         // user types, every keystroke that adds a character makes the
         // new query a refinement of the prior one — the cached bitmap
@@ -1045,7 +1071,9 @@ impl State {
                 (sort_key_for(&m, line, &self.tiebreaks, idx), m, idx)
             })
             .collect();
-        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        if !self.sort_disabled {
+            hits.sort_by(|a, b| a.0.cmp(&b.0));
+        }
         self.hits = hits
             .into_iter()
             .map(|(_, m, idx)| Hit {
@@ -1284,6 +1312,26 @@ fn dispatch_action(state: &mut State, action: &KeyAction) -> Action {
         PreviousHistory => state.previous_history(),
         NextHistory => state.next_history(),
         Suspend => return Action::Suspend,
+        EnableSearch => {
+            if state.search_disabled {
+                state.search_disabled = false;
+                state.refresh_hits();
+            }
+        }
+        DisableSearch => {
+            if !state.search_disabled {
+                state.search_disabled = true;
+                state.refresh_hits();
+            }
+        }
+        ToggleSearch => {
+            state.search_disabled = !state.search_disabled;
+            state.refresh_hits();
+        }
+        ToggleSort => {
+            state.sort_disabled = !state.sort_disabled;
+            state.refresh_hits();
+        }
     }
     Action::Continue
 }

@@ -320,6 +320,12 @@ struct Cli {
     /// where some other process consumes the query.
     #[arg(long)]
     phony: bool,
+
+    /// Start with matching disabled (toggle later via the
+    /// `enable-search` / `disable-search` / `toggle-search` actions).
+    /// Different from --phony in that the user can flip it at runtime.
+    #[arg(long)]
+    disabled: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -1387,6 +1393,8 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             },
             history,
             input_rx,
+            search_disabled: cli.disabled,
+            sort_disabled: cli.no_sort,
         },
     );
     // After the TUI exits, append the final query to the history

@@ -60,6 +60,14 @@ pub enum KeyAction {
     /// Suspend the process (raise SIGTSTP) — leaves raw mode + mouse
     /// capture cleanly first, re-enters them on resume.
     Suspend,
+    /// Turn matching ON (every input is "matched" while it's off).
+    EnableSearch,
+    /// Turn matching OFF.
+    DisableSearch,
+    /// Flip the search-enabled bit.
+    ToggleSearch,
+    /// Flip whether results are sorted by score or kept in input order.
+    ToggleSort,
 }
 
 /// A normalised key. We canonicalise so equivalent crossterm
@@ -210,6 +218,10 @@ pub fn parse_action(name: &str) -> Option<KeyAction> {
         "previous-history" | "prev-history" => PreviousHistory,
         "next-history" => NextHistory,
         "suspend" => Suspend,
+        "enable-search" => EnableSearch,
+        "disable-search" => DisableSearch,
+        "toggle-search" => ToggleSearch,
+        "toggle-sort" => ToggleSort,
         _ => return None,
     })
 }
