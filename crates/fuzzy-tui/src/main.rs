@@ -4,6 +4,7 @@
 //! read lines from stdin, run them through the [`Matcher`] façade,
 //! print the matches. The interactive TUI is a follow-up.
 
+mod ansi;
 mod tui;
 
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -133,6 +134,12 @@ struct Cli {
     /// `--color light,prompt:9`.
     #[arg(long)]
     color: Option<String>,
+
+    /// Strip ANSI escape sequences from input lines for matching, but
+    /// preserve them in the rendered output (so `ls --color`-style
+    /// streams stay coloured).
+    #[arg(long)]
+    ansi: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -409,6 +416,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             height: cli.height.max(4),
             cycle: cli.cycle,
             theme: parse_theme(cli.color.as_deref()),
+            ansi: cli.ansi,
         },
     );
     match outcome {

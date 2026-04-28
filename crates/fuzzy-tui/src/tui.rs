@@ -20,6 +20,8 @@
 use std::io::{self, BufRead, Read, Write};
 use std::time::Duration;
 
+use crate::ansi::Decorated;
+
 use crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -175,6 +177,9 @@ pub struct InteractiveOptions {
     pub cycle: bool,
     /// Visual theme.
     pub theme: Theme,
+    /// Treat input lines as containing ANSI SGR sequences: strip for
+    /// matching, replay for display.
+    pub ansi: bool,
 }
 
 impl Default for InteractiveOptions {
@@ -190,6 +195,7 @@ impl Default for InteractiveOptions {
             height: DEFAULT_HEIGHT,
             cycle: false,
             theme: Theme::DARK,
+            ansi: false,
         }
     }
 }
@@ -215,8 +221,26 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     let (_, rows) = terminal::size()?;
     let top = rows.saturating_sub(height);
 
+    // If --ansi is on, decompose every input line so the matcher sees
+    // visible text and we still have the SGR escapes for rendering.
+    let (inputs, originals, decorations) = if opts.ansi {
+        let mut visibles = Vec::with_capacity(inputs.len());
+        let mut decs = Vec::with_capacity(inputs.len());
+        let originals = inputs.clone();
+        for line in &inputs {
+            let d = Decorated::parse(line);
+            visibles.push(d.visible);
+            decs.push(d.decorations);
+        }
+        (visibles, originals, decs)
+    } else {
+        (inputs, Vec::new(), Vec::new())
+    };
+
     let tiebreaks = default_tiebreaks_for_scheme(opts.scheme);
     let mut state = State::new(inputs, opts.matcher_opts, tiebreaks);
+    state.originals = originals;
+    state.decorations = decorations;
     state.multi = opts.multi;
     state.prompt = opts.prompt;
     state.header_lines = opts.header_lines;
@@ -266,7 +290,15 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
 }
 
 struct State {
+    /// Visible text — what the matcher sees and what `render` prints
+    /// between decoration runs.
     inputs: Vec<String>,
+    /// Original line (with ANSI escapes), used as the accepted output
+    /// when `--ansi` is on. Empty when --ansi is off (we just clone
+    /// `inputs[i]` in that case).
+    originals: Vec<String>,
+    /// Per-line decoration runs. Empty when --ansi is off.
+    decorations: Vec<Vec<(usize, String)>>,
     matcher: Matcher,
     tiebreaks: Vec<Tiebreak>,
     query: String,
@@ -315,6 +347,8 @@ impl State {
         let matcher = Matcher::new("", opts);
         let mut s = Self {
             inputs,
+            originals: Vec::new(),
+            decorations: Vec::new(),
             matcher,
             tiebreaks,
             query: String::new(),
@@ -461,7 +495,19 @@ impl State {
         if self.hits.is_empty() {
             return "";
         }
-        &self.inputs[self.hits[self.cursor].line_idx]
+        let idx = self.hits[self.cursor].line_idx;
+        self.original_or_visible(idx)
+    }
+
+    /// If `--ansi` was on, the original (decorated) line; otherwise the
+    /// visible text. Used for accept/output so users get the raw input
+    /// they piped in.
+    fn original_or_visible(&self, idx: usize) -> &str {
+        if self.originals.is_empty() {
+            &self.inputs[idx]
+        } else {
+            &self.originals[idx]
+        }
     }
 
     fn move_cursor(&mut self, delta: i32) {
@@ -506,7 +552,7 @@ impl State {
         } else {
             self.marks
                 .iter()
-                .map(|&i| self.inputs[i].clone())
+                .map(|&i| self.original_or_visible(i).to_string())
                 .collect()
         }
     }
@@ -684,9 +730,21 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
                 out.queue(SetAttribute(Attribute::Reverse))?;
             }
             let line = &state.inputs[hit.line_idx];
-            write_with_positions(out, line, hit.positions.as_deref(), state.theme.hl)?;
+            let decs = state.decorations.get(hit.line_idx).map(|v| v.as_slice());
+            write_with_positions(
+                out,
+                line,
+                hit.positions.as_deref(),
+                state.theme.hl,
+                decs,
+            )?;
             if cursor_here {
                 out.queue(SetAttribute(Attribute::Reset))?;
+                // Emit a final SGR-reset so the user's input ANSI doesn't
+                // bleed past our row.
+                if decs.is_some() {
+                    out.queue(Print("\x1b[0m"))?;
+                }
             }
         }
     }
@@ -730,24 +788,40 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
 }
 
 /// Emit `line`, highlighting the rune indices in `positions` with the
-/// theme's `hl` color.
+/// theme's `hl` color and (when present) interleaving the input's own
+/// SGR `decorations` between visible runes.
 fn write_with_positions<W: Write>(
     out: &mut W,
     line: &str,
     positions: Option<&[usize]>,
     hl_color: Color,
+    decorations: Option<&[(usize, String)]>,
 ) -> io::Result<()> {
-    let Some(positions) = positions else {
+    // Quick path: no positions, no decorations — just dump the string.
+    if positions.is_none() && decorations.map_or(true, |d| d.is_empty()) {
         out.queue(Print(line))?;
         return Ok(());
-    };
-    let mut sorted: Vec<usize> = positions.to_vec();
+    }
+    let mut sorted: Vec<usize> = positions.map(|p| p.to_vec()).unwrap_or_default();
     sorted.sort_unstable();
     sorted.dedup();
-    let mut next = 0usize;
+
+    let mut next_pos = 0usize;
+    let mut next_dec = 0usize;
+    let decs = decorations.unwrap_or(&[]);
     let mut highlighting = false;
+
     for (idx, ch) in line.chars().enumerate() {
-        let want = sorted.get(next).copied() == Some(idx);
+        // Replay any decorations whose offset == idx.
+        while next_dec < decs.len() && decs[next_dec].0 == idx {
+            // If we're currently highlighting, the input SGR will
+            // override our colors; that's fine — re-enter the highlight
+            // after by toggling `highlighting` so the next rune resets.
+            out.queue(Print(&decs[next_dec].1))?;
+            next_dec += 1;
+        }
+
+        let want = sorted.get(next_pos).copied() == Some(idx);
         if want && !highlighting {
             out.queue(SetForegroundColor(hl_color))?;
             out.queue(SetAttribute(Attribute::Bold))?;
@@ -760,8 +834,13 @@ fn write_with_positions<W: Write>(
         let mut buf = [0u8; 4];
         out.queue(Print(ch.encode_utf8(&mut buf).to_string()))?;
         if want {
-            next += 1;
+            next_pos += 1;
         }
+    }
+    // Trailing decorations (e.g. final reset after the last rune).
+    while next_dec < decs.len() {
+        out.queue(Print(&decs[next_dec].1))?;
+        next_dec += 1;
     }
     if highlighting {
         out.queue(SetAttribute(Attribute::NormalIntensity))?;
