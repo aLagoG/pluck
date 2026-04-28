@@ -4,7 +4,7 @@
 //! read lines from stdin, run them through the [`Matcher`] façade,
 //! print the matches. The interactive TUI is a follow-up.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
@@ -63,6 +63,15 @@ struct Cli {
     /// Print the score before each line (`<score>\t<line>`).
     #[arg(long)]
     show_score: bool,
+
+    /// Highlight matched characters with ANSI bold red. Defaults to on
+    /// when stdout is a tty and the pattern is non-empty.
+    #[arg(long)]
+    highlight: bool,
+
+    /// Force-disable ANSI highlighting even on a tty.
+    #[arg(long, conflicts_with = "highlight")]
+    no_highlight: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -144,6 +153,16 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
+    // Highlight default: tty and non-empty query, unless overridden.
+    let stdout_is_tty = io::stdout().is_terminal();
+    let highlight = if cli.no_highlight {
+        false
+    } else if cli.highlight {
+        true
+    } else {
+        stdout_is_tty && !query.is_empty()
+    };
+
     let opts = MatcherOptions {
         pattern: PatternOptions {
             fuzzy: !cli.exact,
@@ -152,7 +171,7 @@ fn main() -> ExitCode {
             case_mode: cli.case.into(),
             normalize: cli.normalize,
             forward: true,
-            with_pos: false,
+            with_pos: highlight,
         },
         scheme: cli.scheme.into(),
     };
@@ -171,8 +190,29 @@ fn main() -> ExitCode {
     let mut out = stdout.lock();
     let no_sort = cli.no_sort;
 
-    // (sort_key, score, line) — sort_key used to order, score for output.
-    let mut hits: Vec<(Vec<u16>, i32, String)> = Vec::new();
+    struct Hit {
+        key: Vec<u16>,
+        score: i32,
+        line: String,
+        positions: Option<Vec<usize>>,
+    }
+
+    let emit = |out: &mut dyn Write, hit: &Hit| {
+        if cli.show_score {
+            let _ = write!(out, "{}\t", hit.score);
+        }
+        match (highlight, hit.positions.as_ref()) {
+            (true, Some(p)) if !p.is_empty() => {
+                let _ = write_highlighted(out, &hit.line, p);
+            }
+            _ => {
+                let _ = out.write_all(hit.line.as_bytes());
+            }
+        }
+        let _ = out.write_all(b"\n");
+    };
+
+    let mut hits: Vec<Hit> = Vec::new();
     let mut input_index: u32 = 0;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -180,33 +220,67 @@ fn main() -> ExitCode {
             input_index = input_index.wrapping_add(1);
             continue;
         };
+        let mut key = sort_key(m.score, &m, &line, &tiebreaks);
+        key.push((input_index >> 16) as u16);
+        key.push((input_index & 0xFFFF) as u16);
+        let hit = Hit {
+            key,
+            score: m.score,
+            line,
+            positions: m.positions,
+        };
         if no_sort {
-            if cli.show_score {
-                let _ = writeln!(out, "{}\t{}", m.score, line);
-            } else {
-                let _ = writeln!(out, "{}", line);
-            }
+            emit(&mut out, &hit);
         } else {
-            let mut key = sort_key(m.score, &m, &line, &tiebreaks);
-            // Stable tiebreak: original input position (so equal items
-            // come out in insertion order).
-            key.push((input_index >> 16) as u16);
-            key.push((input_index & 0xFFFF) as u16);
-            hits.push((key, m.score, line));
+            hits.push(hit);
         }
         input_index = input_index.wrapping_add(1);
     }
 
     if !no_sort {
-        hits.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, score, line) in &hits {
-            if cli.show_score {
-                let _ = writeln!(out, "{}\t{}", score, line);
-            } else {
-                let _ = writeln!(out, "{}", line);
-            }
+        hits.sort_by(|a, b| a.key.cmp(&b.key));
+        for hit in &hits {
+            emit(&mut out, hit);
         }
     }
 
     ExitCode::SUCCESS
+}
+
+/// Write `line` with the rune positions in `positions` wrapped in
+/// ANSI bold-red.
+fn write_highlighted(
+    out: &mut dyn Write,
+    line: &str,
+    positions: &[usize],
+) -> io::Result<()> {
+    const HL_ON: &[u8] = b"\x1b[1;31m";
+    const HL_OFF: &[u8] = b"\x1b[0m";
+
+    // Convert positions (rune indices) into a sorted, dedup'd set.
+    let mut sorted: Vec<usize> = positions.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut highlighting = false;
+    let mut next = 0;
+    for (idx, ch) in line.chars().enumerate() {
+        let want = sorted.get(next).copied() == Some(idx);
+        if want && !highlighting {
+            out.write_all(HL_ON)?;
+            highlighting = true;
+        } else if !want && highlighting {
+            out.write_all(HL_OFF)?;
+            highlighting = false;
+        }
+        let mut buf = [0u8; 4];
+        out.write_all(ch.encode_utf8(&mut buf).as_bytes())?;
+        if want {
+            next += 1;
+        }
+    }
+    if highlighting {
+        out.write_all(HL_OFF)?;
+    }
+    Ok(())
 }
