@@ -1,0 +1,243 @@
+//! Key-binding vocabulary and parser for `--bind`.
+//!
+//! Mirrors a focused subset of fzf's bind grammar:
+//!
+//! ```text
+//!   --bind 'ctrl-a:beginning-of-line,ctrl-e:end-of-line,tab:toggle+down'
+//!         <-- key   :  action[ + action ][ , <key>:... ]
+//! ```
+//!
+//! Key spec grammar (case-insensitive):
+//!
+//! - Modifiers: `ctrl-`, `alt-`, `shift-` (combinable: `ctrl-shift-x`).
+//! - Named keys: `enter`, `esc`, `tab`, `btab` (or `shift-tab`),
+//!   `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`,
+//!   `end`, `page-up`, `page-down`, `space`.
+//! - A single character: `a`, `Z`, `?`. Bare uppercase is treated as
+//!   `shift-<lower>`.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// A single user action the TUI knows how to perform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyAction {
+    // Cursor movement (in the result list).
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+    // Acceptance / cancellation.
+    Accept,
+    Abort,
+    // Query buffer editing.
+    BackwardChar,
+    ForwardChar,
+    BeginningOfLine,
+    EndOfLine,
+    BackwardDeleteChar,
+    DeleteChar,
+    /// Ctrl-D semantics: delete-forward when the query has content,
+    /// abort when empty.
+    DeleteCharOrAbort,
+    BackwardKillWord,
+    ClearQuery,
+    /// Append a literal character to the query.
+    SelfInsert(char),
+    // Multi-select.
+    Toggle,
+    ToggleUp,
+    ToggleDown,
+    SelectAll,
+    DeselectAll,
+    /// No-op — useful for masking a binding (e.g. `--bind ctrl-c:ignore`).
+    Ignore,
+}
+
+/// A normalised key. We canonicalise so equivalent crossterm
+/// `KeyEvent`s map to the same `Key` (e.g. uppercase chars carry the
+/// SHIFT modifier so they collide with `shift-<lower>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub code: KeyCode,
+    pub mods: KeyModifiers,
+}
+
+impl Key {
+    pub fn new(code: KeyCode, mods: KeyModifiers) -> Self {
+        Self::from_event(KeyEvent::new(code, mods))
+    }
+
+    /// Build a Key from a crossterm event, applying the canonical
+    /// shift-on-uppercase normalization.
+    pub fn from_event(ev: KeyEvent) -> Self {
+        let mut code = ev.code;
+        let mut mods = ev.modifiers;
+        if let KeyCode::Char(c) = code {
+            if c.is_ascii_uppercase() {
+                mods |= KeyModifiers::SHIFT;
+                code = KeyCode::Char(c.to_ascii_lowercase());
+            }
+        }
+        // Strip irrelevant high bits crossterm sometimes leaves on
+        // (e.g. KEYPAD, hyper) so map lookups don't miss.
+        let allowed = KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT;
+        mods &= allowed;
+        Self { code, mods }
+    }
+}
+
+/// Parse a single key spec like `ctrl-a` or `shift-tab`. Returns
+/// `None` if the spec is malformed.
+pub fn parse_key(spec: &str) -> Option<Key> {
+    let spec = spec.trim().to_ascii_lowercase();
+    let mut mods = KeyModifiers::NONE;
+    let mut rest = spec.as_str();
+    loop {
+        if let Some(r) = rest.strip_prefix("ctrl-") {
+            mods |= KeyModifiers::CONTROL;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("alt-") {
+            mods |= KeyModifiers::ALT;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("shift-") {
+            mods |= KeyModifiers::SHIFT;
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    // Special case: terminals send Shift-Tab as a distinct keycode
+    // (BackTab) rather than Tab + SHIFT modifier. Normalise here so
+    // user bindings of `shift-tab` collide with the event we receive.
+    if rest == "tab" && mods.contains(KeyModifiers::SHIFT) {
+        return Some(Key::new(KeyCode::BackTab, mods - KeyModifiers::SHIFT));
+    }
+    let code = match rest {
+        "enter" | "return" | "ret" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Esc,
+        "tab" => KeyCode::Tab,
+        "btab" | "back-tab" | "backtab" => KeyCode::BackTab,
+        "backspace" | "bspace" | "bs" => KeyCode::Backspace,
+        "delete" | "del" => KeyCode::Delete,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "page-up" | "pgup" => KeyCode::PageUp,
+        "page-down" | "pgdn" => KeyCode::PageDown,
+        "space" => KeyCode::Char(' '),
+        s if s.chars().count() == 1 => KeyCode::Char(s.chars().next().unwrap()),
+        _ => return None,
+    };
+    Some(Key::new(code, mods))
+}
+
+/// Parse a single action token. Returns `None` for unknown actions
+/// (caller decides whether to ignore or error).
+pub fn parse_action(name: &str) -> Option<KeyAction> {
+    use KeyAction::*;
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "up" | "k" => Up,
+        "down" | "j" => Down,
+        "page-up" | "pgup" => PageUp,
+        "page-down" | "pgdn" => PageDown,
+        "first" | "top" => First,
+        "last" | "bottom" => Last,
+        "accept" => Accept,
+        "abort" | "cancel" | "exit" => Abort,
+        "backward-char" => BackwardChar,
+        "forward-char" => ForwardChar,
+        "beginning-of-line" | "bol" => BeginningOfLine,
+        "end-of-line" | "eol" => EndOfLine,
+        "backward-delete-char" => BackwardDeleteChar,
+        "delete-char" => DeleteChar,
+        "delete-char/eof" => DeleteCharOrAbort,
+        "backward-kill-word" | "unix-word-rubout" => BackwardKillWord,
+        "clear-query" | "unix-line-discard" => ClearQuery,
+        "toggle" => Toggle,
+        "toggle-up" | "toggle+up" => ToggleUp,
+        "toggle-down" | "toggle+down" => ToggleDown,
+        "select-all" => SelectAll,
+        "deselect-all" => DeselectAll,
+        "ignore" => Ignore,
+        _ => return None,
+    })
+}
+
+/// Parse a full `--bind` spec into `(Key, Vec<KeyAction>)` pairs.
+/// Returns the first malformed binding as an `Err`.
+pub fn parse_bind_spec(spec: &str) -> Result<Vec<(Key, Vec<KeyAction>)>, String> {
+    let mut out = Vec::new();
+    for binding in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (key_str, actions_str) = binding
+            .split_once(':')
+            .ok_or_else(|| format!("missing ':' in binding {binding:?}"))?;
+        let key = parse_key(key_str)
+            .ok_or_else(|| format!("unknown key {key_str:?}"))?;
+        let mut actions = Vec::new();
+        for a in actions_str.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+            let act = parse_action(a)
+                .ok_or_else(|| format!("unknown action {a:?}"))?;
+            actions.push(act);
+        }
+        out.push((key, actions));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_modifier_combos() {
+        let k = parse_key("ctrl-a").unwrap();
+        assert_eq!(k.code, KeyCode::Char('a'));
+        assert_eq!(k.mods, KeyModifiers::CONTROL);
+
+        let k = parse_key("alt-shift-x").unwrap();
+        assert_eq!(k.code, KeyCode::Char('x'));
+        assert_eq!(k.mods, KeyModifiers::ALT | KeyModifiers::SHIFT);
+
+        let k = parse_key("shift-tab").unwrap();
+        assert_eq!(k.code, KeyCode::BackTab);
+        // Terminals report Shift-Tab as BackTab without a SHIFT
+        // modifier; the parser normalises so user bindings line up
+        // with the events we actually receive.
+        assert_eq!(k.mods, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn uppercase_normalises_to_shift() {
+        let bare_upper = Key::from_event(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+        let parsed = parse_key("shift-a").unwrap();
+        assert_eq!(bare_upper, parsed);
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(parse_key("ctrl-").is_none());
+        assert!(parse_key("ctrl-foo").is_none());
+        assert!(parse_action("frobnicate").is_none());
+    }
+
+    #[test]
+    fn parses_full_spec() {
+        let v = parse_bind_spec("ctrl-a:beginning-of-line,ctrl-e:end-of-line,tab:toggle+down")
+            .unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].0, parse_key("ctrl-a").unwrap());
+        assert_eq!(v[0].1, vec![KeyAction::BeginningOfLine]);
+        assert_eq!(v[2].1, vec![KeyAction::Toggle, KeyAction::Down]);
+    }
+
+    #[test]
+    fn errors_are_descriptive() {
+        let e = parse_bind_spec("ctrl-a:wat").unwrap_err();
+        assert!(e.contains("wat"));
+    }
+}

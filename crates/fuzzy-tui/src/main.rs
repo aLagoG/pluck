@@ -5,6 +5,7 @@
 //! print the matches. The interactive TUI is a follow-up.
 
 mod ansi;
+mod keymap;
 mod tui;
 
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -217,6 +218,12 @@ struct Cli {
     /// Disable mouse handling (clicks + scroll). On by default.
     #[arg(long)]
     no_mouse: bool,
+
+    /// Custom key bindings. Format: `KEY:ACTION[+ACTION,...]`.
+    /// Repeatable; later flags override earlier ones for the same key.
+    /// Example: `--bind 'ctrl-a:beginning-of-line,ctrl-e:end-of-line'`
+    #[arg(long)]
+    bind: Vec<String>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -482,6 +489,20 @@ fn read_all_records<R: BufRead>(mut reader: R, sep: u8) -> io::Result<Vec<String
     Ok(out)
 }
 
+/// Combine repeated `--bind` flags into a single (Key → actions) map.
+/// Later flags overwrite earlier ones for the same key.
+fn build_bindings(specs: &[String]) -> Result<Vec<(keymap::Key, Vec<keymap::KeyAction>)>, String> {
+    let mut out: Vec<(keymap::Key, Vec<keymap::KeyAction>)> = Vec::new();
+    for spec in specs {
+        for (k, acts) in keymap::parse_bind_spec(spec)? {
+            // Drop any prior binding for this key.
+            out.retain(|(prev, _)| *prev != k);
+            out.push((k, acts));
+        }
+    }
+    Ok(out)
+}
+
 /// Parse a `--margin` / `--padding` spec: `T`, `T,LR`, or `T,R,B,L`.
 /// Returns `(top, right, bottom, left)` in rows/cols.
 fn parse_insets(spec: &str) -> Result<tui::Insets, String> {
@@ -706,6 +727,13 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             no_unicode: cli.no_unicode,
             tabstop: cli.tabstop.max(1),
             mouse: !cli.no_mouse,
+            bindings: match build_bindings(&cli.bind) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("fuzzy-tui: --bind: {e}");
+                    return ExitCode::from(2);
+                }
+            },
         },
     );
     match outcome {

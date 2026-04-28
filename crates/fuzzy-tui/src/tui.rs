@@ -23,6 +23,7 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthChar;
 
 use crate::ansi::Decorated;
+use crate::keymap::{Key, KeyAction};
 
 use crossterm::{
     cursor,
@@ -340,6 +341,8 @@ pub struct InteractiveOptions {
     pub tabstop: u16,
     /// Enable mouse handling (click + scroll). Default true.
     pub mouse: bool,
+    /// User-supplied key bindings; layered on top of defaults.
+    pub bindings: Vec<(Key, Vec<KeyAction>)>,
 }
 
 impl Default for InteractiveOptions {
@@ -370,6 +373,7 @@ impl Default for InteractiveOptions {
             no_unicode: false,
             tabstop: 8,
             mouse: true,
+            bindings: Vec::new(),
         }
     }
 }
@@ -454,6 +458,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.no_bold = opts.no_bold;
     state.no_unicode = opts.no_unicode;
     state.tabstop = opts.tabstop.max(1);
+    state.bindings = opts.bindings.into_iter().collect();
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -584,6 +589,8 @@ struct State {
     no_unicode: bool,
     /// Tab stop width.
     tabstop: u16,
+    /// User-supplied key bindings.
+    bindings: std::collections::HashMap<Key, Vec<KeyAction>>,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
     /// Last-rendered list viewport — terminal-row of the first list
@@ -648,6 +655,7 @@ impl State {
             no_bold: false,
             no_unicode: false,
             tabstop: 8,
+            bindings: std::collections::HashMap::new(),
             cursor_pos: 0,
             last_list_view: ListView::default(),
         };
@@ -894,86 +902,123 @@ fn sort_key_for(m: &PatternMatch, line: &str, tbs: &[Tiebreak], idx: usize) -> V
 // ---------------------------------------------------------------------------
 
 fn handle_key(state: &mut State, key: KeyEvent) -> Action {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    match (key.code, ctrl) {
-        (KeyCode::Esc, _) => Action::Cancel,
-        (KeyCode::Char('c'), true) | (KeyCode::Char('q'), true) => Action::Cancel,
-        (KeyCode::Char('d'), true) => {
-            // fzf-style: Ctrl-D deletes-forward when the query has
-            // content, cancels only on an empty query.
-            if state.query.is_empty() {
-                Action::Cancel
-            } else {
-                state.delete_after();
-                Action::Continue
-            }
-        }
-        (KeyCode::Enter, _) => Action::Accept,
-        (KeyCode::Tab, _) => {
-            // Tab toggles the current line; in fzf, BTab (Shift-Tab)
-            // toggles + moves up. Without `--multi`, it's a no-op.
-            state.toggle_mark();
-            if shift {
-                state.move_cursor(-1);
-            } else {
-                state.move_cursor(1);
-            }
-            Action::Continue
-        }
-        (KeyCode::BackTab, _) => {
-            state.toggle_mark();
-            state.move_cursor(-1);
-            Action::Continue
-        }
-        (KeyCode::Up, _) | (KeyCode::Char('p'), true) | (KeyCode::Char('k'), true) => {
-            state.move_cursor(-1);
-            Action::Continue
-        }
-        (KeyCode::Down, _) | (KeyCode::Char('n'), true) | (KeyCode::Char('j'), true) => {
-            state.move_cursor(1);
-            Action::Continue
-        }
-        // Cursor movement within the query buffer.
-        (KeyCode::Left, _) | (KeyCode::Char('b'), true) => {
-            state.move_cursor_in_query(-1);
-            Action::Continue
-        }
-        (KeyCode::Right, _) | (KeyCode::Char('f'), true) => {
-            state.move_cursor_in_query(1);
-            Action::Continue
-        }
-        (KeyCode::Home, _) | (KeyCode::Char('a'), true) => {
-            state.cursor_to_start();
-            Action::Continue
-        }
-        (KeyCode::End, _) | (KeyCode::Char('e'), true) => {
-            state.cursor_to_end();
-            Action::Continue
-        }
-        // Edits.
-        (KeyCode::Backspace, _) | (KeyCode::Char('h'), true) => {
-            state.delete_before();
-            Action::Continue
-        }
-        (KeyCode::Delete, _) => {
-            state.delete_after();
-            Action::Continue
-        }
-        (KeyCode::Char('w'), true) => {
-            state.delete_word_before();
-            Action::Continue
-        }
-        (KeyCode::Char('u'), true) => {
-            state.clear_query();
-            Action::Continue
-        }
-        (KeyCode::Char(ch), false) => {
-            state.insert_char(ch);
-            Action::Continue
-        }
-        _ => Action::Continue,
+    let normalized = Key::from_event(key);
+
+    // 1. User binding wins.
+    if let Some(actions) = state.bindings.get(&normalized).cloned() {
+        return run_actions(state, &actions);
     }
+
+    // 2. Otherwise dispatch the default action for this key.
+    let default = default_action_for(&normalized, &key);
+    run_actions(state, &default)
+}
+
+/// The default action(s) for a key when no user binding overrides it.
+fn default_action_for(k: &Key, raw: &KeyEvent) -> Vec<KeyAction> {
+    use KeyAction::*;
+    let ctrl = k.mods.contains(KeyModifiers::CONTROL);
+    let shift = k.mods.contains(KeyModifiers::SHIFT);
+    match (k.code, ctrl) {
+        (KeyCode::Esc, _) => vec![Abort],
+        (KeyCode::Char('c'), true) | (KeyCode::Char('q'), true) => vec![Abort],
+        (KeyCode::Char('d'), true) => vec![DeleteCharOrAbort],
+        (KeyCode::Enter, _) => vec![Accept],
+        (KeyCode::Tab, _) => vec![Toggle, if shift { Up } else { Down }],
+        (KeyCode::BackTab, _) => vec![Toggle, Up],
+        (KeyCode::Up, _) | (KeyCode::Char('p'), true) | (KeyCode::Char('k'), true) => vec![Up],
+        (KeyCode::Down, _) | (KeyCode::Char('n'), true) | (KeyCode::Char('j'), true) => vec![Down],
+        (KeyCode::Left, _) | (KeyCode::Char('b'), true) => vec![BackwardChar],
+        (KeyCode::Right, _) | (KeyCode::Char('f'), true) => vec![ForwardChar],
+        (KeyCode::Home, _) | (KeyCode::Char('a'), true) => vec![BeginningOfLine],
+        (KeyCode::End, _) | (KeyCode::Char('e'), true) => vec![EndOfLine],
+        (KeyCode::PageUp, _) => vec![PageUp],
+        (KeyCode::PageDown, _) => vec![PageDown],
+        (KeyCode::Backspace, _) | (KeyCode::Char('h'), true) => vec![BackwardDeleteChar],
+        (KeyCode::Delete, _) => vec![DeleteChar],
+        (KeyCode::Char('w'), true) => vec![BackwardKillWord],
+        (KeyCode::Char('u'), true) => vec![ClearQuery],
+        (KeyCode::Char(_), false) => {
+            // Self-insert. Pull the character from the *raw* event so
+            // we get the original case (Key::from_event lowercases).
+            if let KeyCode::Char(ch) = raw.code {
+                vec![SelfInsert(ch)]
+            } else {
+                vec![Ignore]
+            }
+        }
+        _ => vec![Ignore],
+    }
+}
+
+fn run_actions(state: &mut State, actions: &[KeyAction]) -> Action {
+    for a in actions {
+        match dispatch_action(state, a) {
+            Action::Continue => continue,
+            other => return other,
+        }
+    }
+    Action::Continue
+}
+
+fn dispatch_action(state: &mut State, action: &KeyAction) -> Action {
+    use KeyAction::*;
+    match action {
+        Up => state.move_cursor(-1),
+        Down => state.move_cursor(1),
+        PageUp => state.move_cursor(-(state.last_list_view.items.max(1) as i32)),
+        PageDown => state.move_cursor(state.last_list_view.items.max(1) as i32),
+        First => state.cursor = 0,
+        Last => {
+            if !state.hits.is_empty() {
+                state.cursor = state.hits.len() - 1;
+            }
+        }
+        Accept => return Action::Accept,
+        Abort => return Action::Cancel,
+        BackwardChar => state.move_cursor_in_query(-1),
+        ForwardChar => state.move_cursor_in_query(1),
+        BeginningOfLine => state.cursor_to_start(),
+        EndOfLine => state.cursor_to_end(),
+        BackwardDeleteChar => state.delete_before(),
+        DeleteChar => state.delete_after(),
+        DeleteCharOrAbort => {
+            if state.query.is_empty() {
+                return Action::Cancel;
+            }
+            state.delete_after();
+        }
+        BackwardKillWord => state.delete_word_before(),
+        ClearQuery => state.clear_query(),
+        SelfInsert(c) => state.insert_char(*c),
+        Toggle => state.toggle_mark(),
+        ToggleUp => {
+            state.toggle_mark();
+            state.move_cursor(-1);
+        }
+        ToggleDown => {
+            state.toggle_mark();
+            state.move_cursor(1);
+        }
+        SelectAll => {
+            if state.multi {
+                let candidates: Vec<usize> =
+                    state.hits.iter().map(|h| h.line_idx).collect();
+                for idx in candidates {
+                    if !state.marks.iter().any(|&m| m == idx) {
+                        state.marks.push(idx);
+                    }
+                }
+            }
+        }
+        DeselectAll => {
+            if state.multi {
+                state.marks.clear();
+            }
+        }
+        Ignore => {}
+    }
+    Action::Continue
 }
 
 fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> {
