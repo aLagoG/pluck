@@ -117,31 +117,48 @@ impl Matcher {
         hits
     }
 
-    /// Parallel scan over `inputs`. Each rayon worker clones the
-    /// matcher once (cheap — pattern, scoring, and a fresh slab) and
-    /// reuses it for the rest of its work-stealing chunk.
+    /// Parallel scan over `inputs`. Each rayon worker uses a thread-
+    /// local [`Slab`] (allocated lazily on first use) and borrows the
+    /// matcher's pattern + scoring read-only — no per-worker matcher
+    /// clone, no per-worker pattern reparse.
     ///
-    /// Returns `(input_index, PatternMatch)` pairs in *no particular
-    /// order*. The caller is expected to compute its own sort keys.
+    /// Returns `(input_index, PatternMatch)` pairs in input-index order
+    /// (sorted before return so `--no-sort` callers see the original
+    /// stream order).
     pub fn scan_par<I>(&self, inputs: &[I]) -> Vec<(usize, crate::pattern::PatternMatch)>
     where
         I: AsRef<str> + Sync,
     {
         use rayon::prelude::*;
+        let pattern = &self.pattern;
+        let scoring = &self.scoring;
         let mut hits: Vec<(usize, crate::pattern::PatternMatch)> = inputs
             .par_iter()
             .enumerate()
-            .map_init(
-                || self.clone(),
-                |worker, (idx, item)| worker.match_str(item.as_ref()).map(|m| (idx, m)),
-            )
-            .filter_map(|x| x)
+            .filter_map(|(idx, item)| {
+                let chars = crate::chars::Chars::from_str(item.as_ref());
+                with_thread_slab(|slab| {
+                    pattern
+                        .match_against(scoring, &chars, Some(slab))
+                        .map(|m| (idx, m))
+                })
+            })
             .collect();
-        // par-collect doesn't preserve order; sort by index so callers
-        // that pass `--no-sort` see results in input order.
         hits.sort_by_key(|(idx, _)| *idx);
         hits
     }
+}
+
+thread_local! {
+    /// One scratch [`Slab`] per rayon worker thread. Lives for the
+    /// lifetime of the thread, so the slab's internal `Vec`s grow
+    /// once and stay grown.
+    static THREAD_SLAB: std::cell::RefCell<Slab> = std::cell::RefCell::new(Slab::default());
+}
+
+/// Run `f` with a borrowed reference to the calling thread's [`Slab`].
+fn with_thread_slab<R, F: FnOnce(&mut Slab) -> R>(f: F) -> R {
+    THREAD_SLAB.with(|cell| f(&mut cell.borrow_mut()))
 }
 
 #[cfg(test)]
