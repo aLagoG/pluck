@@ -37,6 +37,9 @@ pub struct Matcher {
     pattern: Pattern,
     scoring: Scoring,
     slab: Slab,
+    /// Remembered so callers can swap the query without restating
+    /// every pattern/scheme option.
+    opts: MatcherOptions,
 }
 
 impl Matcher {
@@ -49,6 +52,7 @@ impl Matcher {
             // line width; any larger input forces V2 to fall back to
             // V1 instead of allocating fresh.
             slab: Slab::new(100 * 1024, 2048),
+            opts,
         }
     }
 
@@ -59,6 +63,10 @@ impl Matcher {
             pattern,
             scoring: Scoring::init(scheme),
             slab: Slab::new(100 * 1024, 2048),
+            opts: MatcherOptions {
+                pattern: PatternOptions::default(),
+                scheme,
+            },
         }
     }
 
@@ -68,6 +76,16 @@ impl Matcher {
 
     pub fn scoring(&self) -> &Scoring {
         &self.scoring
+    }
+
+    pub fn options(&self) -> MatcherOptions {
+        self.opts
+    }
+
+    /// Re-parse the matcher with a new query string, reusing the
+    /// existing scoring tables and scratch slab.
+    pub fn set_query(&mut self, query: &str) {
+        self.pattern = Pattern::parse(query, self.opts.pattern);
     }
 
     /// Match the pattern against one input; returns `None` for no match.

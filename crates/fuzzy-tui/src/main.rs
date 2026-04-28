@@ -4,6 +4,8 @@
 //! read lines from stdin, run them through the [`Matcher`] façade,
 //! print the matches. The interactive TUI is a follow-up.
 
+mod tui;
+
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
@@ -146,12 +148,11 @@ impl From<SchemeArg> for Scheme {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let Some(query) = cli.filter.as_deref() else {
-        eprintln!(
-            "fuzzy-tui: interactive mode is not implemented yet — pass `--filter QUERY` to use the non-interactive path."
-        );
-        return ExitCode::from(2);
-    };
+
+    if cli.filter.is_none() {
+        return run_interactive(&cli);
+    }
+    let query = cli.filter.as_deref().unwrap();
 
     // Highlight default: tty and non-empty query, unless overridden.
     let stdout_is_tty = io::stdout().is_terminal();
@@ -245,6 +246,52 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn run_interactive(cli: &Cli) -> ExitCode {
+    let opts = MatcherOptions {
+        pattern: PatternOptions {
+            fuzzy: !cli.exact,
+            fuzzy_algo: cli.algo.into(),
+            extended: !cli.no_extended,
+            case_mode: cli.case.into(),
+            normalize: cli.normalize,
+            forward: true,
+            with_pos: true,
+        },
+        scheme: cli.scheme.into(),
+    };
+
+    let inputs = match tui::read_stdin() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fuzzy-tui: failed to read stdin: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let outcome = tui::run(
+        inputs,
+        tui::InteractiveOptions {
+            matcher_opts: opts,
+            initial_query: String::new(),
+            scheme: cli.scheme.into(),
+        },
+    );
+    match outcome {
+        Ok(tui::Outcome::Selected(line)) => {
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            let _ = out.write_all(line.as_bytes());
+            let _ = out.write_all(b"\n");
+            ExitCode::SUCCESS
+        }
+        Ok(tui::Outcome::Cancelled) => ExitCode::from(130),
+        Err(e) => {
+            eprintln!("fuzzy-tui: tui error: {e}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// Write `line` with the rune positions in `positions` wrapped in

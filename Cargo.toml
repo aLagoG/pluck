@@ -18,6 +18,7 @@ fuzzy-matcher = { path = "crates/fuzzy-matcher", version = "0.1.0" }
 # Common third-party crates pinned at the workspace level so the binary and
 # library agree on versions.
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
 memchr = "2"
 
 [profile.release]
