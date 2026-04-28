@@ -35,6 +35,132 @@ use fuzzy_matcher::{
 
 const DEFAULT_HEIGHT: u16 = 20;
 
+/// Visual accents used by the TUI. Mirrors fzf's `--color` token set,
+/// trimmed to the ones we currently render.
+#[derive(Debug, Clone, Copy)]
+pub struct Theme {
+    pub prompt: Color,
+    pub info: Color,
+    /// Foreground for matched runes inside hits.
+    pub hl: Color,
+    /// Marker glyph (`*`) shown in front of marked items.
+    pub marker: Color,
+    /// Pointer glyph (`>`) shown in front of the cursor item.
+    pub pointer: Color,
+    /// Cyan/teal-like header color.
+    pub header: Color,
+}
+
+impl Theme {
+    pub const DARK: Theme = Theme {
+        prompt: Color::Cyan,
+        info: Color::Yellow,
+        hl: Color::Red,
+        marker: Color::Magenta,
+        pointer: Color::Cyan,
+        header: Color::Cyan,
+    };
+
+    pub const LIGHT: Theme = Theme {
+        prompt: Color::Blue,
+        info: Color::DarkYellow,
+        hl: Color::DarkRed,
+        marker: Color::DarkMagenta,
+        pointer: Color::Blue,
+        header: Color::Blue,
+    };
+
+    pub const NO_COLOR: Theme = Theme {
+        prompt: Color::Reset,
+        info: Color::Reset,
+        hl: Color::Reset,
+        marker: Color::Reset,
+        pointer: Color::Reset,
+        header: Color::Reset,
+    };
+
+    /// Apply a `key:color,key:color` override list on top of a base theme.
+    /// Unknown keys are silently ignored — fzf does the same and it
+    /// matters when users carry over an `--color` from a newer fzf.
+    pub fn apply_overrides(mut self, spec: &str) -> Self {
+        for part in spec.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((key, val)) = part.split_once(':') else {
+                continue;
+            };
+            let Some(color) = parse_color(val.trim()) else {
+                continue;
+            };
+            match key.trim() {
+                "prompt" => self.prompt = color,
+                "info" => self.info = color,
+                "hl" | "hl+" => self.hl = color,
+                "marker" => self.marker = color,
+                "pointer" => self.pointer = color,
+                "header" => self.header = color,
+                _ => {}
+            }
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_color_handles_named_and_numeric() {
+        assert_eq!(parse_color("red"), Some(Color::DarkRed));
+        assert_eq!(parse_color("brightred"), Some(Color::Red));
+        assert_eq!(parse_color("12"), Some(Color::AnsiValue(12)));
+        assert_eq!(parse_color("default"), Some(Color::Reset));
+        assert_eq!(parse_color("nonsense"), None);
+    }
+
+    #[test]
+    fn theme_apply_overrides_replaces_only_named_tokens() {
+        let t = Theme::DARK.apply_overrides("prompt:red,info:42,bogus:cyan");
+        assert!(matches!(t.prompt, Color::DarkRed));
+        assert!(matches!(t.info, Color::AnsiValue(42)));
+        assert!(matches!(t.hl, Color::Red)); // unchanged from DARK
+    }
+}
+
+fn parse_color(name: &str) -> Option<Color> {
+    // ANSI 16 + a couple of common fzf aliases.
+    let c = match name.to_ascii_lowercase().as_str() {
+        "default" | "reset" | "-1" => Color::Reset,
+        "black" => Color::Black,
+        "red" => Color::DarkRed,
+        "green" => Color::DarkGreen,
+        "yellow" => Color::DarkYellow,
+        "blue" => Color::DarkBlue,
+        "magenta" => Color::DarkMagenta,
+        "cyan" => Color::DarkCyan,
+        "white" => Color::Grey,
+        "brightblack" | "darkgrey" | "darkgray" => Color::DarkGrey,
+        "brightred" => Color::Red,
+        "brightgreen" => Color::Green,
+        "brightyellow" => Color::Yellow,
+        "brightblue" => Color::Blue,
+        "brightmagenta" => Color::Magenta,
+        "brightcyan" => Color::Cyan,
+        "brightwhite" => Color::White,
+        s => {
+            // Numeric: "9" → Color::AnsiValue(9).
+            if let Ok(n) = s.parse::<u8>() {
+                return Some(Color::AnsiValue(n));
+            }
+            return None;
+        }
+    };
+    Some(c)
+}
+
 pub struct InteractiveOptions {
     pub matcher_opts: MatcherOptions,
     pub initial_query: String,
@@ -47,6 +173,8 @@ pub struct InteractiveOptions {
     pub height: u16,
     /// If true, cursor wraps from top↔bottom.
     pub cycle: bool,
+    /// Visual theme.
+    pub theme: Theme,
 }
 
 impl Default for InteractiveOptions {
@@ -61,6 +189,7 @@ impl Default for InteractiveOptions {
             reverse: false,
             height: DEFAULT_HEIGHT,
             cycle: false,
+            theme: Theme::DARK,
         }
     }
 }
@@ -94,6 +223,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.reverse = opts.reverse;
     state.height = height;
     state.cycle = opts.cycle;
+    state.theme = opts.theme;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -159,6 +289,8 @@ struct State {
     height: u16,
     /// Whether cursor wraps top↔bottom.
     cycle: bool,
+    /// Visual theme.
+    theme: Theme,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
 }
@@ -195,6 +327,7 @@ impl State {
             reverse: false,
             height: DEFAULT_HEIGHT,
             cycle: false,
+            theme: Theme::DARK,
             cursor_pos: 0,
         };
         s.refresh_hits();
@@ -529,18 +662,29 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
         let item_idx = first + row;
         if let Some(hit) = state.hits.get(item_idx) {
             let cursor_here = item_idx == state.cursor;
-            let cursor_glyph = if cursor_here { '>' } else { ' ' };
-            let mark_glyph = if state.is_marked(hit.line_idx) {
-                '*'
+            let marked = state.is_marked(hit.line_idx);
+            // Pointer + marker glyphs, themed.
+            if cursor_here {
+                out.queue(SetForegroundColor(state.theme.pointer))?;
+                out.queue(Print('>'))?;
+                out.queue(ResetColor)?;
             } else {
-                ' '
-            };
+                out.queue(Print(' '))?;
+            }
+            out.queue(Print(' '))?;
+            if marked {
+                out.queue(SetForegroundColor(state.theme.marker))?;
+                out.queue(Print('*'))?;
+                out.queue(ResetColor)?;
+            } else {
+                out.queue(Print(' '))?;
+            }
+            out.queue(Print(' '))?;
             if cursor_here {
                 out.queue(SetAttribute(Attribute::Reverse))?;
             }
-            out.queue(Print(format!("{cursor_glyph} {mark_glyph} ")))?;
             let line = &state.inputs[hit.line_idx];
-            write_with_positions(out, line, hit.positions.as_deref())?;
+            write_with_positions(out, line, hit.positions.as_deref(), state.theme.hl)?;
             if cursor_here {
                 out.queue(SetAttribute(Attribute::Reset))?;
             }
@@ -551,7 +695,7 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     for (i, hline) in state.header_lines.iter().enumerate() {
         out.queue(cursor::MoveTo(0, top + header_start + i as u16))?;
         out.queue(Clear(ClearType::CurrentLine))?;
-        out.queue(SetForegroundColor(Color::Cyan))?;
+        out.queue(SetForegroundColor(state.theme.header))?;
         out.queue(Print(hline))?;
         out.queue(ResetColor)?;
     }
@@ -559,7 +703,7 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     // Status line.
     out.queue(cursor::MoveTo(0, top + status_row))?;
     out.queue(Clear(ClearType::CurrentLine))?;
-    out.queue(SetForegroundColor(Color::Yellow))?;
+    out.queue(SetForegroundColor(state.theme.info))?;
     let mark_suffix = if state.multi && !state.marks.is_empty() {
         format!(" ({} marked)", state.marks.len())
     } else {
@@ -571,7 +715,7 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     // Prompt.
     out.queue(cursor::MoveTo(0, top + prompt_row))?;
     out.queue(Clear(ClearType::CurrentLine))?;
-    out.queue(SetForegroundColor(Color::Cyan))?;
+    out.queue(SetForegroundColor(state.theme.prompt))?;
     out.queue(Print(&state.prompt))?;
     out.queue(ResetColor)?;
     out.queue(Print(&state.query))?;
@@ -585,11 +729,13 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     Ok(())
 }
 
-/// Emit `line`, highlighting the rune indices in `positions` with bold red.
+/// Emit `line`, highlighting the rune indices in `positions` with the
+/// theme's `hl` color.
 fn write_with_positions<W: Write>(
     out: &mut W,
     line: &str,
     positions: Option<&[usize]>,
+    hl_color: Color,
 ) -> io::Result<()> {
     let Some(positions) = positions else {
         out.queue(Print(line))?;
@@ -603,7 +749,7 @@ fn write_with_positions<W: Write>(
     for (idx, ch) in line.chars().enumerate() {
         let want = sorted.get(next).copied() == Some(idx);
         if want && !highlighting {
-            out.queue(SetForegroundColor(Color::Red))?;
+            out.queue(SetForegroundColor(hl_color))?;
             out.queue(SetAttribute(Attribute::Bold))?;
             highlighting = true;
         } else if !want && highlighting {

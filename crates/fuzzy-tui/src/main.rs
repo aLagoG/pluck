@@ -125,6 +125,14 @@ struct Cli {
     /// at the last jumps to the first.
     #[arg(long)]
     cycle: bool,
+
+    /// Color scheme. Either a preset (`dark`, `light`, `no-color`) or
+    /// a comma-separated list of overrides like
+    /// `prompt:cyan,info:yellow,hl:red,marker:magenta,pointer:cyan,header:cyan`.
+    /// A preset followed by overrides also works:
+    /// `--color light,prompt:9`.
+    #[arg(long)]
+    color: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -400,6 +408,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             reverse: cli.reverse,
             height: cli.height.max(4),
             cycle: cli.cycle,
+            theme: parse_theme(cli.color.as_deref()),
         },
     );
     match outcome {
@@ -421,6 +430,37 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Parse `--color [preset[,key:val,...]]` into a `Theme`. The first
+/// token is treated as a preset if it matches one; remaining tokens
+/// (and *all* tokens of the override form `key:val`) are applied on
+/// top.
+fn parse_theme(spec: Option<&str>) -> tui::Theme {
+    let Some(spec) = spec else {
+        return tui::Theme::DARK;
+    };
+    let mut tokens = spec.split(',').map(|t| t.trim()).filter(|t| !t.is_empty());
+    let mut theme = match tokens.clone().next().unwrap_or("") {
+        "dark" => {
+            tokens.next();
+            tui::Theme::DARK
+        }
+        "light" => {
+            tokens.next();
+            tui::Theme::LIGHT
+        }
+        "no-color" | "bw" => {
+            tokens.next();
+            tui::Theme::NO_COLOR
+        }
+        _ => tui::Theme::DARK,
+    };
+    let rest: Vec<String> = tokens.map(|s| s.to_string()).collect();
+    if !rest.is_empty() {
+        theme = theme.apply_overrides(&rest.join(","));
+    }
+    theme
 }
 
 fn print_selection(
