@@ -355,10 +355,21 @@ mod tests {
 
     #[test]
     fn truncate_drops_with_ellipsis() {
-        assert_eq!(truncate_to_width("hello world", 11, ".."), "hello world");
-        assert_eq!(truncate_to_width("hello world", 7, ".."), "hello..");
-        // wide chars: "字" is 2 cols, "字字字" = 6 cols
-        assert_eq!(truncate_to_width("字字字abc", 7, ".."), "字字..");
+        // No truncation: returns the input plus its rune count.
+        assert_eq!(
+            truncate_to_width("hello world", 11, ".."),
+            ("hello world".to_string(), 11)
+        );
+        // Truncated: 5 runes survive ("hello") plus the ellipsis.
+        assert_eq!(
+            truncate_to_width("hello world", 7, ".."),
+            ("hello..".to_string(), 5)
+        );
+        // wide chars: "字" is 2 cols, only 2 fit before the ellipsis.
+        assert_eq!(
+            truncate_to_width("字字字abc", 7, ".."),
+            ("字字..".to_string(), 2)
+        );
     }
 }
 
@@ -1407,12 +1418,17 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
         } else {
             line
         };
-        let line_to_render = truncate_to_width(line_for_render, visible_cols, &state.ellipsis);
+        let (line_to_render, kept_runes) =
+            truncate_to_width(line_for_render, visible_cols, &state.ellipsis);
+        // Drop any positions that fell off the right edge — otherwise
+        // they'd land on the ellipsis chars and highlight them.
+        let trimmed_positions: Option<Vec<usize>> =
+            positions.map(|p| p.iter().copied().filter(|i| *i < kept_runes).collect());
         let hl = if cursor_here { state.theme.hl_plus } else { state.theme.hl };
         write_with_positions(
             out,
             &line_to_render,
-            positions,
+            trimmed_positions.as_deref(),
             hl,
             decs,
             state.no_bold,
@@ -1511,19 +1527,23 @@ fn expand_tabs(s: &str, tabstop: u16, start_col: usize) -> String {
 }
 
 /// Truncate `s` so its display width is at most `cols`, appending
-/// `ellipsis` if anything was dropped.
-fn truncate_to_width(s: &str, cols: usize, ellipsis: &str) -> String {
+/// `ellipsis` if anything was dropped. Returns `(out, kept_runes)`
+/// where `kept_runes` is the number of *original* runes that survived
+/// (so callers can drop match-position highlights that fell off the
+/// right edge — otherwise they'd land on the ellipsis).
+fn truncate_to_width(s: &str, cols: usize, ellipsis: &str) -> (String, usize) {
     let total = display_width(s);
     if total <= cols {
-        return s.to_string();
+        return (s.to_string(), s.chars().count());
     }
     let ellipsis_w = display_width(ellipsis);
     if cols <= ellipsis_w {
-        return ellipsis[..ellipsis.len().min(cols)].to_string();
+        return (ellipsis[..ellipsis.len().min(cols)].to_string(), 0);
     }
     let target = cols - ellipsis_w;
     let mut acc = 0usize;
     let mut out = String::new();
+    let mut kept = 0usize;
     for c in s.chars() {
         let w = c.width().unwrap_or(0);
         if acc + w > target {
@@ -1531,9 +1551,10 @@ fn truncate_to_width(s: &str, cols: usize, ellipsis: &str) -> String {
         }
         acc += w;
         out.push(c);
+        kept += 1;
     }
     out.push_str(ellipsis);
-    out
+    (out, kept)
 }
 
 /// Emit `line`, highlighting the rune indices in `positions` with the
