@@ -8,7 +8,8 @@ into a reusable library crate and a thin CLI/TUI binary.
 ```text
 crates/
 ├── fuzzy-matcher/     # library: algorithms, parser, matcher facade
-└── fuzzy-tui/         # binary: CLI flag parsing + interactive TUI
+├── fuzzy-tui/         # binary: CLI flag parsing + interactive TUI
+└── fuzzy-matcher-py/  # PyO3 bindings (excluded from default cargo build)
 ```
 
 The library is intentionally UI-free so it can be reused — for example,
@@ -109,7 +110,7 @@ cargo test                        # unit + parity (fuzzy-matcher)
 ./target/release/fuzzy-tui --filter 'foo | bar' < some_file
 ```
 
-## Library example
+## Library example (Rust)
 
 ```rust
 use fuzzy_matcher::{Matcher, MatcherOptions};
@@ -121,3 +122,23 @@ for (idx, hit) in hits {
     println!("score={} -> {}", hit.score, lines[idx]);
 }
 ```
+
+## Library example (Python)
+
+```sh
+cargo build -p fuzzy-matcher-py --release
+cp target/release/libfuzzy_matcher_py.{dylib,so} fuzzy_matcher_py.so 2>/dev/null
+```
+
+```python
+import fuzzy_matcher_py as fm
+
+m = fm.Matcher("'main rs$", with_pos=True)
+for idx, hit in m.scan(["src/main.rs", "src/lib.rs", "tests/main.go"]):
+    print(idx, hit.score, hit.positions)
+```
+
+The `fuzzy-matcher-py` crate is excluded from the default workspace
+build because it requires the Python toolchain. Build it explicitly
+with `cargo build -p fuzzy-matcher-py` (or via `maturin develop` for
+a proper wheel install).
