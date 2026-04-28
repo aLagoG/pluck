@@ -224,6 +224,14 @@ struct Cli {
     /// Example: `--bind 'ctrl-a:beginning-of-line,ctrl-e:end-of-line'`
     #[arg(long)]
     bind: Vec<String>,
+
+    /// Comma-separated list of additional accept keys. When one of
+    /// these is pressed, fuzzy-tui exits as if Enter was pressed AND
+    /// prints the key name on the very first output line (mirrors
+    /// fzf's --expect). Useful for shell scripts that branch on
+    /// "what did the user actually press?".
+    #[arg(long)]
+    expect: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -489,6 +497,16 @@ fn read_all_records<R: BufRead>(mut reader: R, sep: u8) -> io::Result<Vec<String
     Ok(out)
 }
 
+/// Parse `--expect KEY,KEY,...` into a list of normalised Keys.
+fn parse_expect(spec: Option<&str>) -> Result<Vec<keymap::Key>, String> {
+    let Some(spec) = spec else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for k in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(keymap::parse_key(k).ok_or_else(|| format!("unknown key {k:?}"))?);
+    }
+    Ok(out)
+}
+
 /// Combine repeated `--bind` flags into a single (Key → actions) map.
 /// Later flags overwrite earlier ones for the same key.
 fn build_bindings(specs: &[String]) -> Result<Vec<(keymap::Key, Vec<keymap::KeyAction>)>, String> {
@@ -734,10 +752,26 @@ fn run_interactive(cli: &Cli) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            expect_keys: match parse_expect(cli.expect.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("fuzzy-tui: --expect: {e}");
+                    return ExitCode::from(2);
+                }
+            },
         },
     );
     match outcome {
-        Ok(tui::Outcome::Selected { lines, query }) => {
+        Ok(tui::Outcome::Selected { lines, query, expect_key }) => {
+            // --expect: emit the key name on the *very first* line so
+            // shells can branch on it. An empty key (Enter triggered)
+            // still emits a blank first line so positions line up.
+            if let Some(name) = expect_key {
+                let stdout = io::stdout();
+                let mut out = stdout.lock();
+                let _ = out.write_all(name.as_bytes());
+                let _ = out.write_all(&[separator]);
+            }
             print_selection(&lines, &query, cli.print_query, separator)
         }
         Ok(tui::Outcome::Cancelled { query }) => {

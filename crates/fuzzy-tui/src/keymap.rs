@@ -88,6 +88,42 @@ impl Key {
     }
 }
 
+/// Render a key in the canonical `[mod-]*name` form fzf uses on
+/// `--expect` output. Inverse of `parse_key` for representable keys.
+pub fn format_key(key: &Key) -> String {
+    let mut s = String::new();
+    if key.mods.contains(KeyModifiers::CONTROL) {
+        s.push_str("ctrl-");
+    }
+    if key.mods.contains(KeyModifiers::ALT) {
+        s.push_str("alt-");
+    }
+    if key.mods.contains(KeyModifiers::SHIFT) {
+        s.push_str("shift-");
+    }
+    let name = match key.code {
+        KeyCode::Enter => "enter".to_string(),
+        KeyCode::Esc => "esc".to_string(),
+        KeyCode::Tab => "tab".to_string(),
+        KeyCode::BackTab => return format!("{}shift-tab", s),
+        KeyCode::Backspace => "backspace".to_string(),
+        KeyCode::Delete => "delete".to_string(),
+        KeyCode::Up => "up".to_string(),
+        KeyCode::Down => "down".to_string(),
+        KeyCode::Left => "left".to_string(),
+        KeyCode::Right => "right".to_string(),
+        KeyCode::Home => "home".to_string(),
+        KeyCode::End => "end".to_string(),
+        KeyCode::PageUp => "page-up".to_string(),
+        KeyCode::PageDown => "page-down".to_string(),
+        KeyCode::Char(' ') => "space".to_string(),
+        KeyCode::Char(c) => c.to_string(),
+        other => format!("{other:?}").to_lowercase(),
+    };
+    s.push_str(&name);
+    s
+}
+
 /// Parse a single key spec like `ctrl-a` or `shift-tab`. Returns
 /// `None` if the spec is malformed.
 pub fn parse_key(spec: &str) -> Option<Key> {
@@ -233,6 +269,18 @@ mod tests {
         assert_eq!(v[0].0, parse_key("ctrl-a").unwrap());
         assert_eq!(v[0].1, vec![KeyAction::BeginningOfLine]);
         assert_eq!(v[2].1, vec![KeyAction::Toggle, KeyAction::Down]);
+    }
+
+    #[test]
+    fn format_key_round_trips_common_keys() {
+        let cases = [
+            "ctrl-a", "alt-x", "shift-tab", "enter", "esc", "tab",
+            "backspace", "delete", "up", "down", "page-up",
+        ];
+        for c in cases {
+            let k = parse_key(c).expect(c);
+            assert_eq!(format_key(&k), c, "round trip {c}");
+        }
     }
 
     #[test]

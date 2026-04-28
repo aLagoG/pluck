@@ -343,6 +343,10 @@ pub struct InteractiveOptions {
     pub mouse: bool,
     /// User-supplied key bindings; layered on top of defaults.
     pub bindings: Vec<(Key, Vec<KeyAction>)>,
+    /// Extra accept keys (`--expect`). When one of these is pressed we
+    /// emit Outcome::Selected and remember which key triggered it so
+    /// the caller can prefix the output.
+    pub expect_keys: Vec<Key>,
 }
 
 impl Default for InteractiveOptions {
@@ -374,6 +378,7 @@ impl Default for InteractiveOptions {
             tabstop: 8,
             mouse: true,
             bindings: Vec::new(),
+            expect_keys: Vec::new(),
         }
     }
 }
@@ -383,7 +388,13 @@ pub enum Outcome {
     /// User accepted a selection — print it on stdout and exit 0.
     /// `lines` carries every accepted line (length 1 for single-select,
     /// 0..N for multi-select), and `query` is the final query buffer.
-    Selected { lines: Vec<String>, query: String },
+    /// `expect_key` is set when an `--expect` key triggered the accept;
+    /// callers prefix it on the first output line.
+    Selected {
+        lines: Vec<String>,
+        query: String,
+        expect_key: Option<String>,
+    },
     /// User cancelled (Esc / Ctrl-C / Ctrl-D / Ctrl-Q).
     Cancelled { query: String },
 }
@@ -459,6 +470,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.no_unicode = opts.no_unicode;
     state.tabstop = opts.tabstop.max(1);
     state.bindings = opts.bindings.into_iter().collect();
+    state.expect_keys = opts.expect_keys;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -474,6 +486,18 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+                // --expect: a matching key short-circuits to Accept and
+                // gets reported to the caller by name.
+                let normalized = Key::from_event(key);
+                if state.expect_keys.contains(&normalized) {
+                    let name = crate::keymap::format_key(&normalized);
+                    let lines = state.accepted_lines();
+                    break Outcome::Selected {
+                        lines,
+                        query: state.query.clone(),
+                        expect_key: Some(name),
+                    };
+                }
                 match handle_key(&mut state, key) {
                     Action::Continue => {}
                     Action::Accept => {
@@ -481,6 +505,15 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                         break Outcome::Selected {
                             lines,
                             query: state.query.clone(),
+                            // Plain Enter (or a custom-bound Accept) —
+                            // emit an empty key on the first line when
+                            // --expect is in use, so the position of
+                            // every subsequent line stays predictable.
+                            expect_key: if state.expect_keys.is_empty() {
+                                None
+                            } else {
+                                Some(String::new())
+                            },
                         };
                     }
                     Action::Cancel => {
@@ -508,6 +541,11 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                             break Outcome::Selected {
                                 lines,
                                 query: state.query.clone(),
+                                expect_key: if state.expect_keys.is_empty() {
+                                    None
+                                } else {
+                                    Some(String::new())
+                                },
                             };
                         }
                         Action::Cancel => {
@@ -591,6 +629,8 @@ struct State {
     tabstop: u16,
     /// User-supplied key bindings.
     bindings: std::collections::HashMap<Key, Vec<KeyAction>>,
+    /// Extra accept keys (`--expect`).
+    expect_keys: Vec<Key>,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
     /// Last-rendered list viewport — terminal-row of the first list
@@ -656,6 +696,7 @@ impl State {
             no_unicode: false,
             tabstop: 8,
             bindings: std::collections::HashMap::new(),
+            expect_keys: Vec::new(),
             cursor_pos: 0,
             last_list_view: ListView::default(),
         };
