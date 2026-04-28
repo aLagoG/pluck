@@ -104,6 +104,18 @@ struct Cli {
     /// the cursor item is printed (matches fzf).
     #[arg(short = 'm', long)]
     multi: bool,
+
+    /// Custom prompt string. Default is `> `.
+    #[arg(long, default_value = "> ")]
+    prompt: String,
+
+    /// Fixed header lines shown above the list (newline-separated).
+    #[arg(long)]
+    header: Option<String>,
+
+    /// Reverse layout — prompt at the top, list below.
+    #[arg(long)]
+    reverse: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -370,6 +382,13 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             initial_query,
             scheme: cli.scheme.into(),
             multi: cli.multi,
+            prompt: cli.prompt.clone(),
+            header_lines: cli
+                .header
+                .as_deref()
+                .map(|h| h.split('\n').map(|s| s.to_string()).collect())
+                .unwrap_or_default(),
+            reverse: cli.reverse,
         },
     );
     match outcome {

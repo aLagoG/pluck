@@ -34,13 +34,29 @@ use fuzzy_matcher::{
 };
 
 const HEIGHT: u16 = 20;
-const PROMPT: &str = "> ";
 
 pub struct InteractiveOptions {
     pub matcher_opts: MatcherOptions,
     pub initial_query: String,
     pub scheme: Scheme,
     pub multi: bool,
+    pub prompt: String,
+    pub header_lines: Vec<String>,
+    pub reverse: bool,
+}
+
+impl Default for InteractiveOptions {
+    fn default() -> Self {
+        Self {
+            matcher_opts: MatcherOptions::default(),
+            initial_query: String::new(),
+            scheme: Scheme::Default,
+            multi: false,
+            prompt: "> ".to_string(),
+            header_lines: Vec::new(),
+            reverse: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -66,6 +82,9 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     let tiebreaks = default_tiebreaks_for_scheme(opts.scheme);
     let mut state = State::new(inputs, opts.matcher_opts, tiebreaks);
     state.multi = opts.multi;
+    state.prompt = opts.prompt;
+    state.header_lines = opts.header_lines;
+    state.reverse = opts.reverse;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -121,6 +140,12 @@ struct State {
     /// Indices into `inputs` that the user has marked (Tab). Insertion
     /// order is preserved on accept.
     marks: Vec<usize>,
+    /// Prompt string rendered before the query buffer.
+    prompt: String,
+    /// Static header lines rendered above the list (or below in reverse).
+    header_lines: Vec<String>,
+    /// Reverse layout: prompt + header at the top, list below.
+    reverse: bool,
 }
 
 #[derive(Clone)]
@@ -150,6 +175,9 @@ impl State {
             cursor: 0,
             multi: false,
             marks: Vec::new(),
+            prompt: "> ".to_string(),
+            header_lines: Vec::new(),
+            reverse: false,
         };
         s.refresh_hits();
         s
@@ -316,18 +344,40 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     let total = state.inputs.len();
     let matched = state.hits.len();
 
-    // Decide how many rows to use for the list (above the status line).
-    let list_rows = (HEIGHT as usize).saturating_sub(2);
-    // First-visible item: keep the cursor in view.
+    // Reserve rows: 1 for prompt, 1 for status, header_lines.len() for header.
+    let header_rows = state.header_lines.len();
+    let list_rows = (HEIGHT as usize)
+        .saturating_sub(2)
+        .saturating_sub(header_rows);
+
+    // Slot row indices within the pane (0..HEIGHT).
+    let (list_start, status_row, prompt_row, header_start) = if state.reverse {
+        // prompt | status | header | list
+        (
+            (2 + header_rows) as u16,
+            1u16,
+            0u16,
+            2u16,
+        )
+    } else {
+        // list | header | status | prompt
+        (
+            0u16,
+            (list_rows + header_rows) as u16,
+            (list_rows + header_rows + 1) as u16,
+            list_rows as u16,
+        )
+    };
+
     let first = if state.cursor >= list_rows {
         state.cursor + 1 - list_rows
     } else {
         0
     };
 
-    // Render top→bottom: list rows, then status, then prompt.
+    // List rows.
     for row in 0..list_rows {
-        out.queue(cursor::MoveTo(0, top + row as u16))?;
+        out.queue(cursor::MoveTo(0, top + list_start + row as u16))?;
         out.queue(Clear(ClearType::CurrentLine))?;
         let item_idx = first + row;
         if let Some(hit) = state.hits.get(item_idx) {
@@ -350,8 +400,17 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
         }
     }
 
-    // Status line: matched/total, plus marked-count if multi mode.
-    out.queue(cursor::MoveTo(0, top + (HEIGHT - 2)))?;
+    // Header lines.
+    for (i, hline) in state.header_lines.iter().enumerate() {
+        out.queue(cursor::MoveTo(0, top + header_start + i as u16))?;
+        out.queue(Clear(ClearType::CurrentLine))?;
+        out.queue(SetForegroundColor(Color::Cyan))?;
+        out.queue(Print(hline))?;
+        out.queue(ResetColor)?;
+    }
+
+    // Status line.
+    out.queue(cursor::MoveTo(0, top + status_row))?;
     out.queue(Clear(ClearType::CurrentLine))?;
     out.queue(SetForegroundColor(Color::Yellow))?;
     let mark_suffix = if state.multi && !state.marks.is_empty() {
@@ -363,10 +422,10 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
     out.queue(ResetColor)?;
 
     // Prompt.
-    out.queue(cursor::MoveTo(0, top + (HEIGHT - 1)))?;
+    out.queue(cursor::MoveTo(0, top + prompt_row))?;
     out.queue(Clear(ClearType::CurrentLine))?;
     out.queue(SetForegroundColor(Color::Cyan))?;
-    out.queue(Print(PROMPT))?;
+    out.queue(Print(&state.prompt))?;
     out.queue(ResetColor)?;
     out.queue(Print(&state.query))?;
     out.queue(cursor::Show)?;
