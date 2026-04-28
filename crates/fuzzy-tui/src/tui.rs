@@ -40,6 +40,7 @@ pub struct InteractiveOptions {
     pub matcher_opts: MatcherOptions,
     pub initial_query: String,
     pub scheme: Scheme,
+    pub multi: bool,
 }
 
 #[derive(Debug)]
@@ -64,6 +65,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
 
     let tiebreaks = default_tiebreaks_for_scheme(opts.scheme);
     let mut state = State::new(inputs, opts.matcher_opts, tiebreaks);
+    state.multi = opts.multi;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -82,12 +84,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
                 match handle_key(&mut state, key) {
                     Action::Continue => {}
                     Action::Accept => {
-                        let line = state.selected_line().to_string();
-                        let lines = if line.is_empty() && state.hits.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![line]
-                        };
+                        let lines = state.accepted_lines();
                         break Outcome::Selected {
                             lines,
                             query: state.query.clone(),
@@ -119,6 +116,11 @@ struct State {
     hits: Vec<Hit>,
     /// Cursor (highlighted item) within `hits`.
     cursor: usize,
+    /// Multi-select mode toggle.
+    multi: bool,
+    /// Indices into `inputs` that the user has marked (Tab). Insertion
+    /// order is preserved on accept.
+    marks: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -146,6 +148,8 @@ impl State {
             query: String::new(),
             hits: Vec::new(),
             cursor: 0,
+            multi: false,
+            marks: Vec::new(),
         };
         s.refresh_hits();
         s
@@ -193,6 +197,41 @@ impl State {
         c = c.clamp(0, len - 1);
         self.cursor = c as usize;
     }
+
+    /// Toggle the mark for the line currently under the cursor.
+    /// No-op when not in multi mode or when the list is empty.
+    fn toggle_mark(&mut self) {
+        if !self.multi || self.hits.is_empty() {
+            return;
+        }
+        let idx = self.hits[self.cursor].line_idx;
+        if let Some(pos) = self.marks.iter().position(|&m| m == idx) {
+            self.marks.remove(pos);
+        } else {
+            self.marks.push(idx);
+        }
+    }
+
+    /// Lines to emit on accept: every marked line in mark-order, or
+    /// (if nothing marked) the current cursor line.
+    fn accepted_lines(&self) -> Vec<String> {
+        if self.marks.is_empty() {
+            if self.hits.is_empty() {
+                Vec::new()
+            } else {
+                vec![self.selected_line().to_string()]
+            }
+        } else {
+            self.marks
+                .iter()
+                .map(|&i| self.inputs[i].clone())
+                .collect()
+        }
+    }
+
+    fn is_marked(&self, line_idx: usize) -> bool {
+        self.marks.iter().any(|&m| m == line_idx)
+    }
 }
 
 fn sort_key_for(m: &PatternMatch, line: &str, tbs: &[Tiebreak], idx: usize) -> Vec<u16> {
@@ -208,12 +247,29 @@ fn sort_key_for(m: &PatternMatch, line: &str, tbs: &[Tiebreak], idx: usize) -> V
 
 fn handle_key(state: &mut State, key: KeyEvent) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match (key.code, ctrl) {
         (KeyCode::Esc, _) => Action::Cancel,
         (KeyCode::Char('c'), true) | (KeyCode::Char('d'), true) | (KeyCode::Char('q'), true) => {
             Action::Cancel
         }
         (KeyCode::Enter, _) => Action::Accept,
+        (KeyCode::Tab, _) => {
+            // Tab toggles the current line; in fzf, BTab (Shift-Tab)
+            // toggles + moves up. Without `--multi`, it's a no-op.
+            state.toggle_mark();
+            if shift {
+                state.move_cursor(-1);
+            } else {
+                state.move_cursor(1);
+            }
+            Action::Continue
+        }
+        (KeyCode::BackTab, _) => {
+            state.toggle_mark();
+            state.move_cursor(-1);
+            Action::Continue
+        }
         (KeyCode::Up, _) | (KeyCode::Char('p'), true) | (KeyCode::Char('k'), true) => {
             // Cursor near the top of the list goes "up" (smaller index).
             state.move_cursor(-1);
@@ -276,11 +332,16 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
         let item_idx = first + row;
         if let Some(hit) = state.hits.get(item_idx) {
             let cursor_here = item_idx == state.cursor;
-            let prefix = if cursor_here { "> " } else { "  " };
+            let cursor_glyph = if cursor_here { '>' } else { ' ' };
+            let mark_glyph = if state.is_marked(hit.line_idx) {
+                '*'
+            } else {
+                ' '
+            };
             if cursor_here {
                 out.queue(SetAttribute(Attribute::Reverse))?;
             }
-            out.queue(Print(prefix))?;
+            out.queue(Print(format!("{cursor_glyph} {mark_glyph} ")))?;
             let line = &state.inputs[hit.line_idx];
             write_with_positions(out, line, hit.positions.as_deref())?;
             if cursor_here {
@@ -289,11 +350,16 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
         }
     }
 
-    // Status line.
+    // Status line: matched/total, plus marked-count if multi mode.
     out.queue(cursor::MoveTo(0, top + (HEIGHT - 2)))?;
     out.queue(Clear(ClearType::CurrentLine))?;
     out.queue(SetForegroundColor(Color::Yellow))?;
-    out.queue(Print(format!("  {}/{}", matched, total)))?;
+    let mark_suffix = if state.multi && !state.marks.is_empty() {
+        format!(" ({} marked)", state.marks.len())
+    } else {
+        String::new()
+    };
+    out.queue(Print(format!("  {}/{}{}", matched, total, mark_suffix)))?;
     out.queue(ResetColor)?;
 
     // Prompt.

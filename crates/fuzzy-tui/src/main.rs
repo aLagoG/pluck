@@ -98,6 +98,12 @@ struct Cli {
     /// Print the final query before the selected item(s).
     #[arg(long)]
     print_query: bool,
+
+    /// Allow selecting multiple items in interactive mode (Tab to mark).
+    /// On accept, every marked item is printed; if nothing is marked,
+    /// the cursor item is printed (matches fzf).
+    #[arg(short = 'm', long)]
+    multi: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -363,6 +369,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             matcher_opts: opts,
             initial_query,
             scheme: cli.scheme.into(),
+            multi: cli.multi,
         },
     );
     match outcome {
