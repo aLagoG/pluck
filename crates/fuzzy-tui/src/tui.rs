@@ -17,7 +17,7 @@
 //! make room, and clear those rows on exit. This keeps the user's
 //! prior shell output visible.
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Write};
 use std::time::Duration;
 
 use unicode_width::UnicodeWidthChar;
@@ -1852,37 +1852,6 @@ fn cleanup<W: Write>(out: &mut W, top: u16, height: u16) -> io::Result<()> {
     out.queue(cursor::MoveTo(0, top))?;
     out.queue(cursor::Show)?;
     out.flush()
-}
-
-/// Read all of stdin into a list. Used when the user pipes input in.
-/// `read0 = true` switches to NUL-delimited records.
-pub fn read_stdin_records(read0: bool) -> io::Result<Vec<String>> {
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    if !read0 {
-        let mut lines = Vec::new();
-        for line in reader.by_ref().lines() {
-            lines.push(line?);
-        }
-        return Ok(lines);
-    }
-    let mut out = Vec::new();
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\0', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if buf.last() == Some(&b'\0') {
-            buf.pop();
-        }
-        out.push(
-            String::from_utf8(std::mem::take(&mut buf))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-        );
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

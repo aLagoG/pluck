@@ -265,6 +265,20 @@ struct Cli {
     /// stdin. Saves typing pipelines (`fuzzy-tui --cmd 'find . -type f'`).
     #[arg(long, env = "FUZZY_TUI_DEFAULT_COMMAND")]
     cmd: Option<String>,
+
+    /// Print bash key-bindings + completion script to stdout, then
+    /// exit. Source it in your `.bashrc` to wire Ctrl-T / Ctrl-R /
+    /// Alt-C into your shell.
+    #[arg(long, exclusive = true)]
+    bash: bool,
+
+    /// Print zsh key-bindings + completion script to stdout, then exit.
+    #[arg(long, exclusive = true)]
+    zsh: bool,
+
+    /// Print fish key-bindings + completion script to stdout, then exit.
+    #[arg(long, exclusive = true)]
+    fish: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -375,8 +389,44 @@ impl From<SchemeArg> for Scheme {
     }
 }
 
+// Upstream's key-binding + completion scripts. Embedded at build time
+// from the fzf-0.72.0 checkout in this repo; on emit we rename the
+// binary references from `fzf` to `fuzzy-tui` so the scripts call us.
+const BASH_KEY_BINDINGS: &str =
+    include_str!("../../../fzf-0.72.0/shell/key-bindings.bash");
+const BASH_COMPLETION: &str =
+    include_str!("../../../fzf-0.72.0/shell/completion.bash");
+const ZSH_KEY_BINDINGS: &str =
+    include_str!("../../../fzf-0.72.0/shell/key-bindings.zsh");
+const ZSH_COMPLETION: &str =
+    include_str!("../../../fzf-0.72.0/shell/completion.zsh");
+const FISH_KEY_BINDINGS: &str =
+    include_str!("../../../fzf-0.72.0/shell/key-bindings.fish");
+
+fn print_shell_script(label: &str, script: &str) {
+    let renamed = script.replace("fzf", "fuzzy-tui");
+    println!("### {label} ###");
+    println!("{}", renamed.trim());
+    println!("### end: {label} ###");
+}
+
 fn main() -> ExitCode {
     let cli = parse_cli();
+
+    if cli.bash {
+        print_shell_script("key-bindings.bash", BASH_KEY_BINDINGS);
+        print_shell_script("completion.bash", BASH_COMPLETION);
+        return ExitCode::SUCCESS;
+    }
+    if cli.zsh {
+        print_shell_script("key-bindings.zsh", ZSH_KEY_BINDINGS);
+        print_shell_script("completion.zsh", ZSH_COMPLETION);
+        return ExitCode::SUCCESS;
+    }
+    if cli.fish {
+        print_shell_script("key-bindings.fish", FISH_KEY_BINDINGS);
+        return ExitCode::SUCCESS;
+    }
 
     if cli.filter.is_none() {
         return run_interactive(&cli);
