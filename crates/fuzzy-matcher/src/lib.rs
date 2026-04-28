@@ -16,7 +16,9 @@
 
 pub mod algo;
 pub mod chars;
+pub mod matcher;
 pub mod normalize;
+pub mod pattern;
 pub mod score;
 pub mod slab;
 
@@ -25,5 +27,9 @@ pub use algo::{
     prefix_match, suffix_match, MatchFn, MatchResult,
 };
 pub use chars::Chars;
+pub use matcher::{Matcher, MatcherOptions};
+pub use pattern::{
+    CaseMode, FuzzyAlgo, Pattern, PatternMatch, PatternOptions, Term, TermSet, TermType,
+};
 pub use score::{Scheme, Scoring};
 pub use slab::Slab;

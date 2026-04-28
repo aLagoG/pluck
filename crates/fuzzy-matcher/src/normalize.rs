@@ -523,6 +523,12 @@ pub fn normalize_rune(r: char) -> char {
     }
 }
 
+/// Normalize every rune of `runes` in place, returning the result as a
+/// new `Vec<char>`. Equivalent of upstream's `algo.NormalizeRunes`.
+pub fn normalize_runes(runes: &[char]) -> Vec<char> {
+    runes.iter().map(|&c| normalize_rune(c)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

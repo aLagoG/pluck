@@ -1,19 +1,17 @@
 //! `fuzzy-tui` — fzf-compatible fuzzy finder CLI.
 //!
 //! Today this only implements the non-interactive `--filter` flow:
-//! read lines from stdin, score them against a query, print matches
-//! (highest score first by default). The interactive TUI is a
-//! follow-up.
+//! read lines from stdin, run them through the [`Matcher`] façade,
+//! print the matches. The interactive TUI is a follow-up.
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 
-use fuzzy_matcher::algo::{
-    exact_match_naive, fuzzy_match_v1, fuzzy_match_v2, MatchFn, MatchResult,
+use fuzzy_matcher::{
+    CaseMode, FuzzyAlgo, Matcher, MatcherOptions, PatternOptions, Scheme,
 };
-use fuzzy_matcher::{Chars, Scheme, Scoring};
 
 /// fzf-compatible fuzzy finder.
 #[derive(Debug, Parser)]
@@ -25,13 +23,13 @@ struct Cli {
     filter: Option<String>,
 
     /// Matching algorithm.
-    #[arg(long, value_enum, default_value_t = Algo::V2)]
-    algo: Algo,
+    #[arg(long, value_enum, default_value_t = AlgoArg::V2)]
+    algo: AlgoArg,
 
     /// Case-matching policy. `smart` is case-insensitive unless the
     /// pattern contains an uppercase character (matches fzf's default).
-    #[arg(long, value_enum, default_value_t = CaseMode::Smart)]
-    case: CaseMode,
+    #[arg(long, value_enum, default_value_t = CaseArg::Smart)]
+    case: CaseArg,
 
     /// Strip diacritics before matching, so "danco" matches "Danço".
     #[arg(long)]
@@ -42,9 +40,13 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = SchemeArg::Default)]
     scheme: SchemeArg,
 
-    /// Match exact substrings instead of fuzzy.
+    /// Treat every term as exact-substring instead of fuzzy.
     #[arg(short = 'e', long)]
     exact: bool,
+
+    /// Disable extended-mode parsing (no `'`, `^`, `$`, `!`, `|`).
+    #[arg(long = "no-extended", short = 'x')]
+    no_extended: bool,
 
     /// Sort results by descending score (default). Pass `--no-sort` to
     /// preserve input order for matched lines.
@@ -57,13 +59,13 @@ struct Cli {
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
-enum Algo {
+enum AlgoArg {
     V1,
     V2,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
-enum CaseMode {
+enum CaseArg {
     Smart,
     Ignore,
     Respect,
@@ -74,6 +76,25 @@ enum SchemeArg {
     Default,
     Path,
     History,
+}
+
+impl From<AlgoArg> for FuzzyAlgo {
+    fn from(a: AlgoArg) -> Self {
+        match a {
+            AlgoArg::V1 => FuzzyAlgo::V1,
+            AlgoArg::V2 => FuzzyAlgo::V2,
+        }
+    }
+}
+
+impl From<CaseArg> for CaseMode {
+    fn from(c: CaseArg) -> Self {
+        match c {
+            CaseArg::Smart => CaseMode::Smart,
+            CaseArg::Ignore => CaseMode::Ignore,
+            CaseArg::Respect => CaseMode::Respect,
+        }
+    }
 }
 
 impl From<SchemeArg> for Scheme {
@@ -95,76 +116,50 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let scoring = Scoring::init(cli.scheme.into());
-    let case_sensitive = match cli.case {
-        CaseMode::Respect => true,
-        CaseMode::Ignore => false,
-        // Smart-case: if the user typed any uppercase character, switch on.
-        CaseMode::Smart => query.chars().any(|c| c.is_uppercase()),
+    let opts = MatcherOptions {
+        pattern: PatternOptions {
+            fuzzy: !cli.exact,
+            fuzzy_algo: cli.algo.into(),
+            extended: !cli.no_extended,
+            case_mode: cli.case.into(),
+            normalize: cli.normalize,
+            forward: true,
+            with_pos: false,
+        },
+        scheme: cli.scheme.into(),
     };
-    let pattern: Vec<char> = if case_sensitive {
-        query.chars().collect()
-    } else {
-        query.chars().flat_map(|c| c.to_lowercase()).collect()
-    };
-
-    let matcher: MatchFn = if cli.exact {
-        exact_match_naive
-    } else {
-        match cli.algo {
-            Algo::V1 => fuzzy_match_v1,
-            Algo::V2 => fuzzy_match_v2,
-        }
-    };
+    let mut matcher = Matcher::new(query, opts);
 
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let normalize = cli.normalize;
     let no_sort = cli.no_sort;
 
-    let mut hits: Vec<(MatchResult, String)> = Vec::new();
+    let mut hits: Vec<(i32, String)> = Vec::new();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
-        let chars = Chars::from_str(&line);
-        let (res, _) = matcher(
-            &scoring,
-            case_sensitive,
-            normalize,
-            true,
-            &chars,
-            &pattern,
-            false,
-            None,
-        );
-        if res.start < 0 {
-            continue;
-        }
+        let Some(m) = matcher.match_str(&line) else { continue };
         if no_sort {
-            // Stream straight through.
             if cli.show_score {
-                let _ = writeln!(out, "{}\t{}", res.score, line);
+                let _ = writeln!(out, "{}\t{}", m.score, line);
             } else {
                 let _ = writeln!(out, "{}", line);
             }
         } else {
-            hits.push((res, line));
+            hits.push((m.score, line));
         }
     }
 
     if !no_sort {
-        // Stable descending sort: higher score first, then by length
-        // (shorter first), then by the lexicographic input order. This
-        // matches fzf's default tiebreak chain (`--tiebreak=length`).
+        // Default tiebreak: score desc, then length asc, then byte order.
         hits.sort_by(|a, b| {
-            b.0.score
-                .cmp(&a.0.score)
+            b.0.cmp(&a.0)
                 .then_with(|| a.1.len().cmp(&b.1.len()))
                 .then_with(|| a.1.cmp(&b.1))
         });
-        for (res, line) in &hits {
+        for (score, line) in &hits {
             if cli.show_score {
-                let _ = writeln!(out, "{}\t{}", res.score, line);
+                let _ = writeln!(out, "{}\t{}", score, line);
             } else {
                 let _ = writeln!(out, "{}", line);
             }
