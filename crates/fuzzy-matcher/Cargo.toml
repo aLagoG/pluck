@@ -13,3 +13,4 @@ name = "fuzzy_matcher"
 [dependencies]
 memchr = { workspace = true }
 rayon = { workspace = true }
+regex = { workspace = true }

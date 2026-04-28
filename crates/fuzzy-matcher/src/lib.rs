@@ -23,6 +23,7 @@ pub mod pattern;
 pub mod score;
 pub mod slab;
 pub mod tiebreak;
+pub mod tokenizer;
 
 pub use algo::{
     equal_match, exact_match_boundary, exact_match_naive, fuzzy_match_v1, fuzzy_match_v2,
@@ -37,3 +38,4 @@ pub use pattern::{
 pub use score::{Scheme, Scoring};
 pub use slab::Slab;
 pub use tiebreak::{default_tiebreaks_for_scheme, sort_key, Tiebreak};
+pub use tokenizer::{parse_range, parse_ranges, select_fields, tokenize, Delimiter, Range, Token};

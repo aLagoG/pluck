@@ -30,6 +30,7 @@ crossterm = "0.28"
 memchr = "2"
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"] }
 rayon = "1"
+regex = "1"
 
 [profile.release]
 lto = "thin"
