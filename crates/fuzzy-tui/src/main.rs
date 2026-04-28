@@ -116,6 +116,15 @@ struct Cli {
     /// Reverse layout — prompt at the top, list below.
     #[arg(long)]
     reverse: bool,
+
+    /// TUI pane height in rows (default 20).
+    #[arg(long, default_value_t = 20)]
+    height: u16,
+
+    /// Wrap the cursor: Up at the first row jumps to the last, Down
+    /// at the last jumps to the first.
+    #[arg(long)]
+    cycle: bool,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -389,6 +398,8 @@ fn run_interactive(cli: &Cli) -> ExitCode {
                 .map(|h| h.split('\n').map(|s| s.to_string()).collect())
                 .unwrap_or_default(),
             reverse: cli.reverse,
+            height: cli.height.max(4),
+            cycle: cli.cycle,
         },
     );
     match outcome {

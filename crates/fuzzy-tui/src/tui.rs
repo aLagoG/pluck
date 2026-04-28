@@ -33,7 +33,7 @@ use fuzzy_matcher::{
     Tiebreak,
 };
 
-const HEIGHT: u16 = 20;
+const DEFAULT_HEIGHT: u16 = 20;
 
 pub struct InteractiveOptions {
     pub matcher_opts: MatcherOptions,
@@ -43,6 +43,10 @@ pub struct InteractiveOptions {
     pub prompt: String,
     pub header_lines: Vec<String>,
     pub reverse: bool,
+    /// Number of terminal rows the pane occupies. Minimum 4.
+    pub height: u16,
+    /// If true, cursor wraps from top↔bottom.
+    pub cycle: bool,
 }
 
 impl Default for InteractiveOptions {
@@ -55,6 +59,8 @@ impl Default for InteractiveOptions {
             prompt: "> ".to_string(),
             header_lines: Vec::new(),
             reverse: false,
+            height: DEFAULT_HEIGHT,
+            cycle: false,
         }
     }
 }
@@ -73,11 +79,12 @@ pub enum Outcome {
 pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome> {
     let mut tty = open_tty_writer()?;
     let _raw = RawGuard::enter()?;
-    // Reserve `HEIGHT` rows by scrolling the buffer up and parking the
+    let height = opts.height.max(4);
+    // Reserve `height` rows by scrolling the buffer up and parking the
     // cursor at the top of the cleared area.
-    tty.queue(ScrollUp(HEIGHT))?;
+    tty.queue(ScrollUp(height))?;
     let (_, rows) = terminal::size()?;
-    let top = rows.saturating_sub(HEIGHT);
+    let top = rows.saturating_sub(height);
 
     let tiebreaks = default_tiebreaks_for_scheme(opts.scheme);
     let mut state = State::new(inputs, opts.matcher_opts, tiebreaks);
@@ -85,6 +92,8 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.prompt = opts.prompt;
     state.header_lines = opts.header_lines;
     state.reverse = opts.reverse;
+    state.height = height;
+    state.cycle = opts.cycle;
     if !opts.initial_query.is_empty() {
         state.set_query(opts.initial_query);
     }
@@ -122,7 +131,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
             _ => {}
         }
     };
-    cleanup(&mut tty, top)?;
+    cleanup(&mut tty, top, height)?;
     Ok(outcome)
 }
 
@@ -146,6 +155,10 @@ struct State {
     header_lines: Vec<String>,
     /// Reverse layout: prompt + header at the top, list below.
     reverse: bool,
+    /// Pane height in rows.
+    height: u16,
+    /// Whether cursor wraps top↔bottom.
+    cycle: bool,
     /// Cursor position within the query, in **rune** units.
     cursor_pos: usize,
 }
@@ -180,6 +193,8 @@ impl State {
             prompt: "> ".to_string(),
             header_lines: Vec::new(),
             reverse: false,
+            height: DEFAULT_HEIGHT,
+            cycle: false,
             cursor_pos: 0,
         };
         s.refresh_hits();
@@ -322,7 +337,13 @@ impl State {
         }
         let len = self.hits.len() as i32;
         let mut c = self.cursor as i32 + delta;
-        c = c.clamp(0, len - 1);
+        if self.cycle {
+            // Wrap modulo len; rust's `%` on negatives keeps the sign,
+            // so add `len` first.
+            c = ((c % len) + len) % len;
+        } else {
+            c = c.clamp(0, len - 1);
+        }
         self.cursor = c as usize;
     }
 
@@ -472,11 +493,11 @@ fn render<W: Write>(out: &mut W, state: &State, top: u16) -> io::Result<()> {
 
     // Reserve rows: 1 for prompt, 1 for status, header_lines.len() for header.
     let header_rows = state.header_lines.len();
-    let list_rows = (HEIGHT as usize)
+    let list_rows = (state.height as usize)
         .saturating_sub(2)
         .saturating_sub(header_rows);
 
-    // Slot row indices within the pane (0..HEIGHT).
+    // Slot row indices within the pane (0..state.height).
     let (list_start, status_row, prompt_row, header_start) = if state.reverse {
         // prompt | status | header | list
         (
@@ -603,8 +624,8 @@ fn write_with_positions<W: Write>(
     Ok(())
 }
 
-fn cleanup<W: Write>(out: &mut W, top: u16) -> io::Result<()> {
-    for row in 0..HEIGHT {
+fn cleanup<W: Write>(out: &mut W, top: u16, height: u16) -> io::Result<()> {
+    for row in 0..height {
         out.queue(cursor::MoveTo(0, top + row))?;
         out.queue(Clear(ClearType::CurrentLine))?;
     }
