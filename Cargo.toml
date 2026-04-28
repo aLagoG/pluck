@@ -3,6 +3,14 @@ resolver = "2"
 members = [
     "crates/fuzzy-matcher",
     "crates/fuzzy-tui",
+    "crates/fuzzy-matcher-py",
+]
+# Keep the python crate out of the default `cargo build` since it
+# requires the python toolchain to be installed. Build it explicitly
+# with `cargo build -p fuzzy-matcher-py` (or via maturin).
+default-members = [
+    "crates/fuzzy-matcher",
+    "crates/fuzzy-tui",
 ]
 
 [workspace.package]
@@ -20,6 +28,7 @@ fuzzy-matcher = { path = "crates/fuzzy-matcher", version = "0.1.0" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 memchr = "2"
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"] }
 rayon = "1"
 
 [profile.release]

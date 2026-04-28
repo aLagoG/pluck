@@ -1,0 +1,8 @@
+# PyO3 extension modules don't link against libpython; symbols are
+# resolved by the host interpreter at import time. macOS needs the
+# linker to be told this explicitly.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
