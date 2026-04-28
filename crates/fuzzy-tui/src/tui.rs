@@ -97,7 +97,14 @@ pub enum InfoMode {
 /// trimmed to the ones we currently render.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
+    /// Default foreground (used as a fallback wherever we don't have a
+    /// more specific token).
+    pub fg: Color,
+    /// Default background.
+    pub bg: Color,
+    /// Prompt prefix color.
     pub prompt: Color,
+    /// Status / info line color.
     pub info: Color,
     /// Foreground for matched runes inside hits.
     pub hl: Color,
@@ -105,36 +112,78 @@ pub struct Theme {
     pub marker: Color,
     /// Pointer glyph (`>`) shown in front of the cursor item.
     pub pointer: Color,
-    /// Cyan/teal-like header color.
+    /// Header text color.
     pub header: Color,
+    /// Color of the user's current query characters.
+    pub query: Color,
+    /// Color of the leading column (gutter) where the pointer/marker live.
+    pub gutter: Color,
+    /// Border / scrollbar / separator color.
+    pub border: Color,
+    /// Foreground of the *selected* row's text (overrides `fg` when
+    /// the cursor is on it).
+    pub fg_plus: Color,
+    /// Background of the selected row.
+    pub bg_plus: Color,
+    /// Highlight color on the selected row.
+    pub hl_plus: Color,
+    /// Color used for "disabled" UI bits (e.g. `--phony` indicator).
+    pub disabled: Color,
 }
 
 impl Theme {
     pub const DARK: Theme = Theme {
+        fg: Color::Reset,
+        bg: Color::Reset,
         prompt: Color::Cyan,
         info: Color::Yellow,
         hl: Color::Red,
         marker: Color::Magenta,
         pointer: Color::Cyan,
         header: Color::Cyan,
+        query: Color::Reset,
+        gutter: Color::Reset,
+        border: Color::DarkGrey,
+        fg_plus: Color::Reset,
+        bg_plus: Color::Reset,
+        hl_plus: Color::Red,
+        disabled: Color::DarkGrey,
     };
 
     pub const LIGHT: Theme = Theme {
+        fg: Color::Reset,
+        bg: Color::Reset,
         prompt: Color::Blue,
         info: Color::DarkYellow,
         hl: Color::DarkRed,
         marker: Color::DarkMagenta,
         pointer: Color::Blue,
         header: Color::Blue,
+        query: Color::Reset,
+        gutter: Color::Reset,
+        border: Color::Grey,
+        fg_plus: Color::Reset,
+        bg_plus: Color::Reset,
+        hl_plus: Color::DarkRed,
+        disabled: Color::Grey,
     };
 
     pub const NO_COLOR: Theme = Theme {
+        fg: Color::Reset,
+        bg: Color::Reset,
         prompt: Color::Reset,
         info: Color::Reset,
         hl: Color::Reset,
         marker: Color::Reset,
         pointer: Color::Reset,
         header: Color::Reset,
+        query: Color::Reset,
+        gutter: Color::Reset,
+        border: Color::Reset,
+        fg_plus: Color::Reset,
+        bg_plus: Color::Reset,
+        hl_plus: Color::Reset,
+        disabled: Color::Reset,
     };
 
     /// Apply a `key:color,key:color` override list on top of a base theme.
@@ -153,12 +202,21 @@ impl Theme {
                 continue;
             };
             match key.trim() {
+                "fg" => self.fg = color,
+                "bg" => self.bg = color,
                 "prompt" => self.prompt = color,
-                "info" => self.info = color,
-                "hl" | "hl+" => self.hl = color,
+                "info" | "spinner" => self.info = color,
+                "hl" => self.hl = color,
+                "hl+" => self.hl_plus = color,
+                "fg+" => self.fg_plus = color,
+                "bg+" => self.bg_plus = color,
                 "marker" => self.marker = color,
                 "pointer" => self.pointer = color,
                 "header" => self.header = color,
+                "query" => self.query = color,
+                "gutter" => self.gutter = color,
+                "border" | "scrollbar" | "separator" | "label" => self.border = color,
+                "disabled" => self.disabled = color,
                 _ => {}
             }
         }
@@ -1061,11 +1119,12 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
             line
         };
         let line_to_render = truncate_to_width(line_for_render, visible_cols, &state.ellipsis);
+        let hl = if cursor_here { state.theme.hl_plus } else { state.theme.hl };
         write_with_positions(
             out,
             &line_to_render,
             positions,
-            state.theme.hl,
+            hl,
             decs,
             state.no_bold,
         )?;
@@ -1105,7 +1164,9 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
     out.queue(SetForegroundColor(state.theme.prompt))?;
     out.queue(Print(&state.prompt))?;
     out.queue(ResetColor)?;
+    out.queue(SetForegroundColor(state.theme.query))?;
     out.queue(Print(&state.query))?;
+    out.queue(ResetColor)?;
     // InfoMode::Inline appends the count after the query.
     if matches!(state.info, InfoMode::Inline) {
         out.queue(Print("  "))?;
@@ -1362,6 +1423,8 @@ fn draw_border<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Result<
     let right = geom.pane_left + geom.pane_width.saturating_sub(1);
     let bottom = geom.pane_top + geom.pane_height.saturating_sub(1);
 
+    out.queue(SetForegroundColor(state.theme.border))?;
+
     // Top border (with optional centered label).
     out.queue(cursor::MoveTo(geom.pane_left, geom.pane_top))?;
     out.queue(Print(tl))?;
@@ -1394,6 +1457,7 @@ fn draw_border<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Result<
     out.queue(Print(bl))?;
     for _ in 0..inside_w { out.queue(Print(b))?; }
     out.queue(Print(br))?;
+    out.queue(ResetColor)?;
     Ok(())
 }
 
