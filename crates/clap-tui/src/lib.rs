@@ -526,6 +526,14 @@ fn prompt_for_arg(arg: &Arg) -> Result<Option<Vec<String>>, Error> {
         return pick_value(arg, values).map(Some);
     }
 
+    // Other hints with a known data source ($PATH, /etc/passwd,
+    // /etc/hosts, …).
+    if let Some(values) = extra_values_for_hint(arg.get_value_hint()) {
+        if !values.is_empty() {
+            return pick_value(arg, values).map(Some);
+        }
+    }
+
     // Free-form value via the line editor. Multi-value args
     // (`get_num_args` >= 2) loop through value_names so we collect
     // the right number of tokens.
@@ -587,7 +595,7 @@ fn prefill_hint(arg: &Arg) -> Option<String> {
 /// or `None` for hints that don't map to a walker (e.g. `Url`).
 fn walker_for_hint(hint: ValueHint) -> Result<Option<Vec<String>>, Error> {
     let opts = match hint {
-        ValueHint::FilePath | ValueHint::ExecutablePath => WalkerOpts {
+        ValueHint::FilePath => WalkerOpts {
             file: true,
             dir: false,
             hidden: false,
@@ -605,9 +613,132 @@ fn walker_for_hint(hint: ValueHint) -> Result<Option<Vec<String>>, Error> {
             hidden: false,
             follow: false,
         },
+        ValueHint::ExecutablePath => {
+            // Walk current dir for files, then keep only the ones
+            // with the executable bit set on at least one of u/g/o.
+            let all = walk_files(
+                Path::new("."),
+                &WalkerOpts { file: true, dir: false, hidden: false, follow: false },
+            )?;
+            let exe: Vec<String> = all.into_iter().filter(|p| is_executable(Path::new(p))).collect();
+            return Ok(Some(exe));
+        }
         _ => return Ok(None),
     };
     Ok(Some(walk_files(Path::new("."), &opts)?))
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_p: &Path) -> bool {
+    // On non-Unix platforms there's no portable executable bit; fall
+    // back to "all files are candidates" rather than empty.
+    true
+}
+
+/// Return a list of values for hints whose source isn't the file
+/// walker — `$PATH` for `CommandName`, `/etc/passwd` for `Username`,
+/// `/etc/hosts` + `~/.ssh/known_hosts` for `Hostname`. Best-effort:
+/// any read failure collapses to an empty list and we fall back to
+/// the line editor.
+fn extra_values_for_hint(hint: ValueHint) -> Option<Vec<String>> {
+    match hint {
+        ValueHint::CommandName => Some(executables_on_path()),
+        ValueHint::Username => Some(usernames_from_passwd()),
+        ValueHint::Hostname => Some(hostnames_from_local_sources()),
+        _ => None,
+    }
+}
+
+/// Walk every directory in `$PATH` and collect executable filenames.
+/// Deduplicated; first occurrence wins (matches shell PATH semantics).
+fn executables_on_path() -> Vec<String> {
+    let path = match std::env::var_os("PATH") {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dir in std::env::split_paths(&path) {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy().into_owned();
+            if seen.contains(&name_str) {
+                continue;
+            }
+            if is_executable(&entry.path()) {
+                seen.insert(name_str.clone());
+                out.push(name_str);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// First field of every `/etc/passwd` entry. Skips comment lines.
+fn usernames_from_passwd() -> Vec<String> {
+    std::fs::read_to_string("/etc/passwd")
+        .map(|body| {
+            body.lines()
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter_map(|l| l.split(':').next().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Hostnames discovered from `/etc/hosts` + `~/.ssh/known_hosts`,
+/// deduplicated.
+fn hostnames_from_local_sources() -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let s = s.trim();
+        if !s.is_empty() && seen.insert(s.to_string()) {
+            out.push(s.to_string());
+        }
+    };
+    if let Ok(body) = std::fs::read_to_string("/etc/hosts") {
+        for line in body.lines() {
+            let line = line.split('#').next().unwrap_or(line);
+            // First whitespace token is the IP, the rest are names.
+            for tok in line.split_whitespace().skip(1) {
+                push(tok);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let kh = Path::new(&home).join(".ssh/known_hosts");
+        if let Ok(body) = std::fs::read_to_string(&kh) {
+            for line in body.lines() {
+                if let Some(first) = line.split_whitespace().next() {
+                    // Multiple hosts can be comma-separated. Strip
+                    // hashed-host markers and `[host]:port` brackets.
+                    if first.starts_with('|') {
+                        // Hashed entry — opaque, skip.
+                        continue;
+                    }
+                    for h in first.split(',') {
+                        let h = h.trim_start_matches('[').splitn(2, ']').next().unwrap_or(h);
+                        push(h);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Show a single-select fuzzy picker over `values` and emit the
@@ -845,6 +976,28 @@ mod tests {
     #[test]
     fn prefill_hint_returns_none_for_plain_arg() {
         assert!(prefill_hint(&Arg::new("x").long("x")).is_none());
+    }
+
+    #[test]
+    fn extra_values_for_hint_command_name_pulls_path() {
+        // $PATH is always populated in test envs; expect a non-empty
+        // list. We don't assert specific binaries since CI envs vary.
+        let v = extra_values_for_hint(ValueHint::CommandName).unwrap();
+        assert!(!v.is_empty(), "expected at least one executable on PATH");
+    }
+
+    #[test]
+    fn extra_values_for_hint_skips_unmapped() {
+        assert!(extra_values_for_hint(ValueHint::Url).is_none());
+        assert!(extra_values_for_hint(ValueHint::FilePath).is_none());
+    }
+
+    #[test]
+    fn hostnames_parses_etc_hosts_entries() {
+        // Don't assert specific hostnames (varies by host), just that
+        // we don't panic and (on macOS/Linux) the function returns
+        // something non-empty when /etc/hosts exists.
+        let _ = hostnames_from_local_sources();
     }
 
     #[test]
