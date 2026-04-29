@@ -89,7 +89,7 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
     // Walk the command tree, picking nested subcommands as we go.
     let mut current = cmd;
     loop {
-        let subs: Vec<&Command> = current.get_subcommands().collect();
+        let subs: Vec<&Command> = visible_subcommands(&current);
         if subs.is_empty() {
             break;
         }
@@ -103,10 +103,7 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
     }
 
     // Multi-select which args to provide; required ones auto-include.
-    let visible_args: Vec<&Arg> = current
-        .get_arguments()
-        .filter(|a| !matches!(a.get_id().as_str(), "help" | "version"))
-        .collect();
+    let visible_args = visible_arguments(&current);
     let to_prompt = if visible_args.is_empty() {
         Vec::new()
     } else {
@@ -119,6 +116,30 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
         }
     }
     Ok(argv)
+}
+
+/// Subcommands the user should see: skip ones marked `hide(true)`
+/// and the auto-injected `help` subcommand. Sorted by `display_order`.
+fn visible_subcommands(cmd: &Command) -> Vec<&Command> {
+    let mut subs: Vec<&Command> = cmd
+        .get_subcommands()
+        .filter(|sc| !sc.is_hide_set() && sc.get_name() != "help")
+        .collect();
+    subs.sort_by_key(|sc| sc.get_display_order());
+    subs
+}
+
+/// Arguments the user should see: skip ones marked `hide(true)` and
+/// clap's auto-injected `--help` / `--version`. Sorted by
+/// `display_order`.
+fn visible_arguments(cmd: &Command) -> Vec<&Arg> {
+    let mut args: Vec<&Arg> = cmd
+        .get_arguments()
+        .filter(|a| !a.is_hide_set())
+        .filter(|a| !matches!(a.get_id().as_str(), "help" | "version"))
+        .collect();
+    args.sort_by_key(|a| a.get_display_order());
+    args
 }
 
 /// Sentinel row prepended to the args multi-select so the user can
@@ -145,7 +166,16 @@ fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
         .iter()
         .map(|sc| {
             let about = sc.get_about().map(|s| s.to_string()).unwrap_or_default();
-            format!("{}\t{}", sc.get_name(), about)
+            // Fold visible aliases into the matchable text so typing
+            // an alias still finds the command. Display layout:
+            // `name (alias1, alias2)\tabout`
+            let aliases: Vec<&str> = sc.get_visible_aliases().collect();
+            let display = if aliases.is_empty() {
+                sc.get_name().to_string()
+            } else {
+                format!("{} ({})", sc.get_name(), aliases.join(", "))
+            };
+            format!("{display}\t{about}")
         })
         .collect();
 
@@ -158,7 +188,15 @@ fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
         Outcome::Cancelled { .. } => return Err(Error::Cancelled),
     };
     let line = lines.into_iter().next().ok_or(Error::Cancelled)?;
-    Ok(line.split('\t').next().unwrap_or(&line).to_string())
+    // First column may be `name (alias1, alias2)` — strip the parens
+    // suffix to recover the canonical name.
+    let first_col = line.split('\t').next().unwrap_or(&line);
+    let name = first_col
+        .split_whitespace()
+        .next()
+        .unwrap_or(first_col)
+        .to_string();
+    Ok(name)
 }
 
 /// Multi-select picker over the leaf command's arguments. Required
@@ -174,7 +212,22 @@ fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
     inputs.extend(args.iter().map(|a| {
         let tag = if a.is_required_set() { "[req]" } else { "[opt]" };
         let help = a.get_help().map(|s| s.to_string()).unwrap_or_default();
-        format!("{}\t{}\t{}", arg_label(a), tag, help)
+        // Fold visible long + short aliases into the matchable text
+        // so users can find an arg by any name they remember.
+        let mut display = arg_label(a);
+        let long_aliases: Vec<&str> = a.get_visible_aliases().into_iter().flatten().collect();
+        let short_aliases: Vec<char> = a
+            .get_visible_short_aliases()
+            .into_iter()
+            .flatten()
+            .collect();
+        if !long_aliases.is_empty() || !short_aliases.is_empty() {
+            let mut alias_strs: Vec<String> =
+                long_aliases.iter().map(|s| format!("--{s}")).collect();
+            alias_strs.extend(short_aliases.iter().map(|c| format!("-{c}")));
+            display = format!("{display} ({})", alias_strs.join(", "));
+        }
+        format!("{display}\t{tag}\t{help}")
     }));
 
     let opts = InteractiveOptions {
@@ -201,7 +254,16 @@ fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
     } else {
         lines
             .into_iter()
-            .map(|l| l.split('\t').next().unwrap_or(&l).to_string())
+            .map(|l| {
+                // Strip the optional `(--alias, -x)` suffix to recover
+                // the canonical label.
+                let first_col = l.split('\t').next().unwrap_or(&l);
+                first_col
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(first_col)
+                    .to_string()
+            })
             .collect()
     };
 
@@ -461,5 +523,32 @@ mod tests {
         // contains at least one file.
         assert!(!opts.is_empty());
         assert!(walker_for_hint(ValueHint::Url).unwrap().is_none());
+    }
+
+    #[test]
+    fn visible_arguments_filters_hidden_and_orders_by_display_order() {
+        // Clap auto-increments display_order by insertion index when
+        // not set explicitly, so to test the sort we use only explicit
+        // orders and verify the resulting sequence.
+        let cmd = Command::new("t")
+            .arg(Arg::new("a").long("a").display_order(3))
+            .arg(Arg::new("secret").long("secret").hide(true).display_order(0))
+            .arg(Arg::new("b").long("b").display_order(2))
+            .arg(Arg::new("c").long("c").display_order(1));
+        let v = visible_arguments(&cmd);
+        let ids: Vec<&str> = v.iter().map(|a| a.get_id().as_str()).collect();
+        assert!(!ids.contains(&"secret"), "hidden arg leaked through");
+        assert_eq!(ids, vec!["c", "b", "a"]);
+    }
+
+    #[test]
+    fn visible_subcommands_filters_hidden_and_help() {
+        let cmd = Command::new("t")
+            .subcommand(Command::new("alpha"))
+            .subcommand(Command::new("beta").hide(true))
+            .subcommand(Command::new("help"));
+        let v = visible_subcommands(&cmd);
+        let names: Vec<&str> = v.iter().map(|c| c.get_name()).collect();
+        assert_eq!(names, vec!["alpha"]);
     }
 }
