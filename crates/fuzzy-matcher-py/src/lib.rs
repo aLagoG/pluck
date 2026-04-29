@@ -190,10 +190,19 @@ impl Matcher {
         extended: bool,
         with_pos: bool,
     ) -> PyResult<Self> {
+        // Explicitly listing every field — instead of `..default()`
+        // — makes the Rust compiler error if upstream adds a new
+        // `MatcherOptions` field, forcing us to consciously decide
+        // whether to expose it. The currently-defaulted fields are
+        // CLI-mode niceties (`delimiter`/`nth` for `--nth` field
+        // selection, `phony` for `--bind`-driven UIs) that don't
+        // map cleanly to a per-call Python API.
         let opts = fm::MatcherOptions {
             pattern: build_pattern_opts(algo, case, normalize, extended, with_pos)?,
             scheme: parse_scheme(scheme)?,
-            ..fm::MatcherOptions::default()
+            delimiter: fm::Delimiter::default(),
+            nth: Vec::new(),
+            phony: false,
         };
         Ok(Self {
             inner: fm::Matcher::new(query, opts),
@@ -211,16 +220,24 @@ impl Matcher {
     }
 
     /// Score a list of lines in parallel. Returns a list of
-    /// `(input_index, Match)` pairs in score order.
-    fn scan<'py>(&self, py: Python<'py>, inputs: Vec<String>) -> Bound<'py, PyList> {
-        let hits = self.inner.scan_par(&inputs);
+    /// `(input_index, Match)` pairs in score order. Releases the GIL
+    /// during the parallel scan so other Python threads can run.
+    fn scan<'py>(
+        &self,
+        py: Python<'py>,
+        inputs: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        // The matcher is rayon-parallel and CPU-bound; let other
+        // Python threads do work while we crunch.
+        let hits = py.allow_threads(|| self.inner.scan_par(&inputs));
         let result = PyList::empty_bound(py);
         for (idx, m) in hits {
             let m = pattern_match_to_match(m);
-            let tuple = PyTuple::new_bound(py, &[idx.into_py(py), Py::new(py, m).unwrap().into_py(py)]);
-            result.append(tuple).unwrap();
+            let py_match = Py::new(py, m)?;
+            let tuple = PyTuple::new_bound(py, &[idx.into_py(py), py_match.into_py(py)]);
+            result.append(tuple)?;
         }
-        result
+        Ok(result)
     }
 }
 
