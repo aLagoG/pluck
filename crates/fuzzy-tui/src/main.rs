@@ -5,10 +5,13 @@
 //! print the matches. The interactive TUI is a follow-up.
 
 mod ansi;
+mod input;
 mod keymap;
+mod shell_scripts;
+mod tmux;
 mod tui;
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
@@ -448,27 +451,6 @@ impl From<SchemeArg> for Scheme {
     }
 }
 
-// Upstream's key-binding + completion scripts. Embedded at build time
-// from the fzf-0.72.0 checkout in this repo; on emit we rename the
-// binary references from `fzf` to `fuzzy-tui` so the scripts call us.
-const BASH_KEY_BINDINGS: &str =
-    include_str!("../../../fzf-0.72.0/shell/key-bindings.bash");
-const BASH_COMPLETION: &str =
-    include_str!("../../../fzf-0.72.0/shell/completion.bash");
-const ZSH_KEY_BINDINGS: &str =
-    include_str!("../../../fzf-0.72.0/shell/key-bindings.zsh");
-const ZSH_COMPLETION: &str =
-    include_str!("../../../fzf-0.72.0/shell/completion.zsh");
-const FISH_KEY_BINDINGS: &str =
-    include_str!("../../../fzf-0.72.0/shell/key-bindings.fish");
-
-fn print_shell_script(label: &str, script: &str) {
-    let renamed = script.replace("fzf", "fuzzy-tui");
-    println!("### {label} ###");
-    println!("{}", renamed.trim());
-    println!("### end: {label} ###");
-}
-
 fn main() -> ExitCode {
     let cli = parse_cli();
 
@@ -477,24 +459,24 @@ fn main() -> ExitCode {
     // inner invocation we just spawned).
     if cli.tmux.is_some() && !cli.no_tmux {
         if std::env::var_os("TMUX").is_some() {
-            return relaunch_in_tmux_popup(&cli);
+            return tmux::relaunch_in_tmux_popup(cli.tmux.as_deref());
         }
         eprintln!("fuzzy-tui: --tmux requires $TMUX to be set");
         return ExitCode::from(2);
     }
 
     if cli.bash {
-        print_shell_script("key-bindings.bash", BASH_KEY_BINDINGS);
-        print_shell_script("completion.bash", BASH_COMPLETION);
+        shell_scripts::print_shell_script("key-bindings.bash", shell_scripts::BASH_KEY_BINDINGS);
+        shell_scripts::print_shell_script("completion.bash", shell_scripts::BASH_COMPLETION);
         return ExitCode::SUCCESS;
     }
     if cli.zsh {
-        print_shell_script("key-bindings.zsh", ZSH_KEY_BINDINGS);
-        print_shell_script("completion.zsh", ZSH_COMPLETION);
+        shell_scripts::print_shell_script("key-bindings.zsh", shell_scripts::ZSH_KEY_BINDINGS);
+        shell_scripts::print_shell_script("completion.zsh", shell_scripts::ZSH_COMPLETION);
         return ExitCode::SUCCESS;
     }
     if cli.fish {
-        print_shell_script("key-bindings.fish", FISH_KEY_BINDINGS);
+        shell_scripts::print_shell_script("key-bindings.fish", shell_scripts::FISH_KEY_BINDINGS);
         return ExitCode::SUCCESS;
     }
 
@@ -550,14 +532,16 @@ fn main() -> ExitCode {
     // borrow from the buffer. Saves 1 String allocation per line on
     // huge inputs (~25-30 % wall-time win on 1M-line `--filter`
     // benches with light matchers).
-    let buf = match read_input_buffer(&cli) {
+    let buf = match input::read_input_buffer(
+        cli.cmd.as_deref(), &cli.walker, &cli.walker_root,
+    ) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("fuzzy-tui: failed reading input: {e}");
             return ExitCode::from(2);
         }
     };
-    let mut lines = match buffer_to_lines(&buf, cli.read0) {
+    let mut lines = match input::buffer_to_lines(&buf, cli.read0) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("fuzzy-tui: input is not valid UTF-8: {e}");
@@ -624,478 +608,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Read the entire input as one byte buffer. Used by the `--filter`
-/// path to feed scan_par with zero-copy `&str` slices.
-fn read_input_buffer(cli: &Cli) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let stdin_is_tty = io::stdin().is_terminal();
-    if stdin_is_tty {
-        if let Some(cmd) = cli.cmd.as_deref() {
-            return read_command_bytes(cmd);
-        }
-        let opts = parse_walker_flags(&cli.walker)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let lines = walk_files(std::path::Path::new(&cli.walker_root), &opts)?;
-        // Walker returns owned Strings; concat with newlines so the
-        // splitter sees them as records. Cost: one big alloc instead
-        // of N tiny ones. Defer per-entry zero-copy to a future pass.
-        return Ok(lines.join("\n").into_bytes());
-    }
-    let mut buf = Vec::new();
-    io::stdin().read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-fn read_command_bytes(cmd: &str) -> io::Result<Vec<u8>> {
-    use std::process::{Command, Stdio};
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()?;
-    Ok(out.stdout)
-}
-
-/// Split a UTF-8 buffer into borrowed line slices. Validates UTF-8
-/// once for the whole buffer; per-line slicing is then zero-copy.
-/// Drops the trailing empty record produced by an EOF terminator.
-fn buffer_to_lines<'a>(
-    buf: &'a [u8],
-    null_delim: bool,
-) -> Result<Vec<&'a str>, std::str::Utf8Error> {
-    let s = std::str::from_utf8(buf)?;
-    if s.is_empty() {
-        return Ok(Vec::new());
-    }
-    let sep = if null_delim { '\0' } else { '\n' };
-    let mut lines: Vec<&str> = s.split(sep).collect();
-    if lines.last() == Some(&"") {
-        lines.pop();
-    }
-    Ok(lines)
-}
-
-/// Build the input list according to the CLI:
-///
-/// - stdin is a tty + `--cmd`/`FUZZY_TUI_DEFAULT_COMMAND` set → spawn
-///   the shell command and use its stdout.
-/// - stdin is a tty + no command → walk the filesystem (`--walker`).
-/// - otherwise → read stdin (newline- or NUL-delimited).
-fn read_input_lines(cli: &Cli) -> io::Result<Vec<String>> {
-    let stdin_is_tty = io::stdin().is_terminal();
-    if stdin_is_tty {
-        if let Some(cmd) = cli.cmd.as_deref() {
-            return read_command_lines(cmd, cli.read0);
-        }
-        let opts = parse_walker_flags(&cli.walker)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        return walk_files(std::path::Path::new(&cli.walker_root), &opts);
-    }
-    let stdin = io::stdin();
-    if cli.read0 {
-        read_all_records(stdin.lock(), b'\0')
-    } else {
-        read_all_lines(stdin.lock())
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct WalkerOpts {
-    file: bool,
-    dir: bool,
-    hidden: bool,
-    follow: bool,
-}
-
-fn parse_walker_flags(spec: &str) -> Result<WalkerOpts, String> {
-    let mut o = WalkerOpts::default();
-    for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match tok {
-            "file" => o.file = true,
-            "dir" => o.dir = true,
-            "hidden" => o.hidden = true,
-            "follow" => o.follow = true,
-            other => return Err(format!("unknown --walker flag {other:?}")),
-        }
-    }
-    if !o.file && !o.dir {
-        return Err("--walker must include at least one of `file` or `dir`".into());
-    }
-    Ok(o)
-}
-
-/// Recursively walk `root` and emit matching entries as relative paths.
-/// Errors on individual entries are swallowed (treated as
-/// "skip this") so a single permission-denied subdir doesn't kill the
-/// whole walk — same way fzf behaves.
-fn walk_files(root: &std::path::Path, opts: &WalkerOpts) -> io::Result<Vec<String>> {
-    let mut out = Vec::new();
-    walk_inner(root, opts, &mut out);
-    Ok(out)
-}
-
-fn walk_inner(dir: &std::path::Path, opts: &WalkerOpts, out: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !opts.hidden && name_str.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let meta = if opts.follow {
-            std::fs::metadata(&path)
-        } else {
-            entry.metadata()
-        };
-        let Ok(meta) = meta else { continue };
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            if opts.dir {
-                out.push(path.to_string_lossy().into_owned());
-            }
-            walk_inner(&path, opts, out);
-        } else if ft.is_file() {
-            if opts.file {
-                out.push(path.to_string_lossy().into_owned());
-            }
-        } else if ft.is_symlink() && opts.follow {
-            // Resolve the target and treat accordingly.
-            if let Ok(target_meta) = std::fs::metadata(&path) {
-                if target_meta.is_dir() && opts.dir {
-                    out.push(path.to_string_lossy().into_owned());
-                    walk_inner(&path, opts, out);
-                } else if target_meta.is_file() && opts.file {
-                    out.push(path.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-}
-
-/// Split a captured stdout buffer into lines. Pulled out as its own
-/// function so we can unit-test the trailing-empty-record handling.
-fn split_records(stdout: &[u8], null_delim: bool) -> Vec<String> {
-    let sep = if null_delim { b'\0' } else { b'\n' };
-    let mut lines: Vec<String> = stdout
-        .split(|&b| b == sep)
-        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-        .collect();
-    if matches!(lines.last(), Some(s) if s.is_empty()) {
-        lines.pop();
-    }
-    lines
-}
-
-/// Re-spawn ourselves inside a `tmux display-popup`. Stages stdin to
-/// a temp file (the popup can't inherit a piped stdin) and captures
-/// stdout to another temp file, then prints it after the popup exits.
-fn relaunch_in_tmux_popup(cli: &Cli) -> ExitCode {
-    let spec = cli.tmux.as_deref().unwrap_or("center,80%,60%");
-    let (width, height) = parse_tmux_size(spec).unwrap_or(("80%".into(), "60%".into()));
-
-    // Temp files for stdin / stdout passthrough.
-    let pid = std::process::id();
-    let dir = std::env::temp_dir();
-    let in_path = dir.join(format!("fuzzy-tui-{pid}.in"));
-    let out_path = dir.join(format!("fuzzy-tui-{pid}.out"));
-
-    // Capture stdin into in_path. If stdin is a tty, leave it empty so
-    // the inner invocation falls through to --cmd / walker.
-    if !io::stdin().is_terminal() {
-        match std::fs::File::create(&in_path)
-            .and_then(|mut f| io::copy(&mut io::stdin(), &mut f).map(|_| f))
-        {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("fuzzy-tui: --tmux stdin stage failed: {e}");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    // Empty out file so we always have something to read after.
-    let _ = std::fs::File::create(&out_path);
-
-    // Build the inner command. Strip --tmux from argv and add
-    // --no-tmux so the inner invocation runs the picker for real.
-    let exe = std::env::current_exe().unwrap_or_else(|_| "fuzzy-tui".into());
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut inner_args: Vec<String> = Vec::with_capacity(argv.len() + 1);
-    let mut i = 0;
-    while i < argv.len() {
-        let a = &argv[i];
-        if a == "--tmux" {
-            // Skip its optional value too if it doesn't start with '-'.
-            if argv.get(i + 1).map_or(false, |v| !v.starts_with('-')) {
-                i += 1;
-            }
-        } else if a.starts_with("--tmux=") {
-            // bundled value form
-        } else {
-            inner_args.push(a.clone());
-        }
-        i += 1;
-    }
-    inner_args.push("--no-tmux".into());
-
-    let inner_cmd = format!(
-        "{} {} < {} > {}",
-        sh_quote(&exe.to_string_lossy()),
-        inner_args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" "),
-        sh_quote(&in_path.to_string_lossy()),
-        sh_quote(&out_path.to_string_lossy()),
-    );
-
-    let status = std::process::Command::new("tmux")
-        .args(["display-popup", "-E", "-w", &width, "-h", &height, "--",
-               "sh", "-c", &inner_cmd])
-        .status();
-
-    let exit = match status {
-        Ok(s) => s.code().unwrap_or(1) as u8,
-        Err(e) => {
-            eprintln!("fuzzy-tui: --tmux: tmux invocation failed: {e}");
-            return ExitCode::from(2);
-        }
-    };
-
-    // Replay captured stdout, then clean up.
-    if let Ok(body) = std::fs::read(&out_path) {
-        let _ = std::io::Write::write_all(&mut io::stdout().lock(), &body);
-    }
-    let _ = std::fs::remove_file(&in_path);
-    let _ = std::fs::remove_file(&out_path);
-
-    ExitCode::from(exit)
-}
-
-/// Parse `[POS][,WIDTH,HEIGHT]`. POS is currently informational only.
-fn parse_tmux_size(spec: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = spec.split(',').collect();
-    match parts.as_slice() {
-        [_pos] => Some(("80%".into(), "60%".into())),
-        [_pos, w, h] => Some((w.to_string(), h.to_string())),
-        _ => None,
-    }
-}
-
-/// POSIX shell quote (matches the `shell_quote` in tui.rs but lives
-/// here to avoid a cross-module dep).
-fn sh_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for c in s.chars() {
-        if c == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(c);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-/// Spawn a background thread that reads input incrementally and
-/// pushes each line on the returned channel. The TUI drains the
-/// channel each tick so items appear as they arrive (matches fzf's
-/// streaming behaviour for `find . | fzf` over big trees).
-fn spawn_streaming_reader(cli: &Cli) -> std::sync::mpsc::Receiver<String> {
-    use std::sync::mpsc;
-    let (tx, rx) = mpsc::channel::<String>();
-    // Snapshot the bits we need so the closure is 'static.
-    let cmd = cli.cmd.clone();
-    let read0 = cli.read0;
-    let walker_root = cli.walker_root.clone();
-    let walker_spec = cli.walker.clone();
-
-    std::thread::spawn(move || {
-        let stdin_is_tty = io::stdin().is_terminal();
-        if stdin_is_tty {
-            if let Some(cmd) = cmd {
-                stream_command(&cmd, read0, &tx);
-            } else if let Ok(opts) = parse_walker_flags(&walker_spec) {
-                stream_walker(std::path::Path::new(&walker_root), &opts, &tx);
-            }
-        } else {
-            stream_stdin(read0, &tx);
-        }
-    });
-    rx
-}
-
-fn stream_stdin(null_delim: bool, tx: &std::sync::mpsc::Sender<String>) {
-    use std::io::BufRead;
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    if !null_delim {
-        for line in reader.lines() {
-            let Ok(line) = line else { return };
-            if tx.send(line).is_err() {
-                return;
-            }
-        }
-        return;
-    }
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = match reader.read_until(b'\0', &mut buf) {
-            Ok(n) => n,
-            Err(_) => return,
-        };
-        if n == 0 {
-            return;
-        }
-        if buf.last() == Some(&b'\0') {
-            buf.pop();
-        }
-        let Ok(s) = String::from_utf8(std::mem::take(&mut buf)) else { return };
-        if tx.send(s).is_err() {
-            return;
-        }
-    }
-}
-
-fn stream_command(cmd: &str, null_delim: bool, tx: &std::sync::mpsc::Sender<String>) {
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    else {
-        return;
-    };
-    let Some(stdout) = child.stdout.take() else { return };
-    let mut reader = BufReader::new(stdout);
-    if !null_delim {
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    } else {
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            let n = match reader.read_until(b'\0', &mut buf) {
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            if n == 0 {
-                break;
-            }
-            if buf.last() == Some(&b'\0') {
-                buf.pop();
-            }
-            let Ok(s) = String::from_utf8(std::mem::take(&mut buf)) else { break };
-            if tx.send(s).is_err() {
-                break;
-            }
-        }
-    }
-    let _ = child.wait();
-}
-
-fn stream_walker(
-    root: &std::path::Path,
-    opts: &WalkerOpts,
-    tx: &std::sync::mpsc::Sender<String>,
-) {
-    walk_stream_inner(root, opts, tx);
-}
-
-fn walk_stream_inner(
-    dir: &std::path::Path,
-    opts: &WalkerOpts,
-    tx: &std::sync::mpsc::Sender<String>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !opts.hidden && name_str.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let meta = if opts.follow {
-            std::fs::metadata(&path)
-        } else {
-            entry.metadata()
-        };
-        let Ok(meta) = meta else { continue };
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            if opts.dir && tx.send(path.to_string_lossy().into_owned()).is_err() {
-                return;
-            }
-            walk_stream_inner(&path, opts, tx);
-        } else if ft.is_file() {
-            if opts.file && tx.send(path.to_string_lossy().into_owned()).is_err() {
-                return;
-            }
-        } else if ft.is_symlink() && opts.follow {
-            if let Ok(target_meta) = std::fs::metadata(&path) {
-                if target_meta.is_dir() && opts.dir {
-                    let _ = tx.send(path.to_string_lossy().into_owned());
-                    walk_stream_inner(&path, opts, tx);
-                } else if target_meta.is_file() && opts.file {
-                    let _ = tx.send(path.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-}
-
-/// Spawn `sh -c CMD`, capture its stdout, split by `\n` (or `\0` when
-/// `null_delim` is set). Stderr is inherited so users see the
-/// command's diagnostics.
-fn read_command_lines(cmd: &str, null_delim: bool) -> io::Result<Vec<String>> {
-    use std::process::{Command, Stdio};
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()?;
-    Ok(split_records(&out.stdout, null_delim))
-}
-
-fn read_all_lines<R: BufRead>(reader: R) -> io::Result<Vec<String>> {
-    let mut out = Vec::new();
-    for line in reader.lines() {
-        out.push(line?);
-    }
-    Ok(out)
-}
-
-/// Read records terminated by `sep`. Returns `String`s; non-UTF-8 input
-/// is rejected (matches what `read_all_lines` would do via `BufRead::lines`).
-fn read_all_records<R: BufRead>(mut reader: R, sep: u8) -> io::Result<Vec<String>> {
-    let mut out = Vec::new();
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = reader.read_until(sep, &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if buf.last() == Some(&sep) {
-            buf.pop();
-        }
-        let s = String::from_utf8(std::mem::take(&mut buf))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        out.push(s);
-    }
-    Ok(out)
-}
 
 /// Parse `--expect KEY,KEY,...` into a list of normalised Keys.
 fn parse_expect(spec: Option<&str>) -> Result<Vec<keymap::Key>, String> {
@@ -1250,25 +762,14 @@ fn shell_split(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod cli_tests {
-    use super::{read_command_lines, shell_split, split_records};
+    use super::shell_split;
     #[test]
     fn shell_split_basic() {
         assert_eq!(shell_split("--foo bar --baz"), vec!["--foo", "bar", "--baz"]);
         assert_eq!(shell_split(""), Vec::<String>::new());
     }
-    #[test]
-    fn split_records_drops_trailing_terminator() {
-        assert_eq!(split_records(b"a\nb\nc\n", false), vec!["a", "b", "c"]);
-        assert_eq!(split_records(b"a\nb\nc", false), vec!["a", "b", "c"]);
-        assert_eq!(split_records(b"", false), Vec::<String>::new());
-        assert_eq!(split_records(b"x\0y\0", true), vec!["x", "y"]);
-    }
-
-    #[test]
-    fn read_command_lines_runs_shell() {
-        let v = read_command_lines("printf 'a\\nb\\nc\\n'", false).unwrap();
-        assert_eq!(v, vec!["a", "b", "c"]);
-    }
+    // The split_records / read_command_lines / walker tests live in
+    // src/input.rs alongside the functions they test now.
 
     #[test]
     fn history_appends_dedupes_and_trims() {
@@ -1304,86 +805,6 @@ mod cli_tests {
         assert_eq!(body, "gamma\ndelta\nepsilon\n", "trimmed to last 3");
 
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn parse_walker_flags_basic() {
-        let o = super::parse_walker_flags("file,hidden,follow").unwrap();
-        assert!(o.file && o.hidden && o.follow);
-        assert!(!o.dir);
-        assert!(super::parse_walker_flags("dir").unwrap().dir);
-        assert!(super::parse_walker_flags("").is_err()); // no file/dir
-        assert!(super::parse_walker_flags("hidden").is_err());
-        assert!(super::parse_walker_flags("nonsense").is_err());
-    }
-
-    #[test]
-    fn walk_files_finds_entries() {
-        // Walk our own crate dir; should find at least Cargo.toml.
-        let opts = super::WalkerOpts {
-            file: true, dir: false, hidden: false, follow: true,
-        };
-        let v = super::walk_files(std::path::Path::new("."), &opts).unwrap();
-        assert!(v.iter().any(|p| p.ends_with("Cargo.toml")), "got {v:?}");
-    }
-
-    /// Build a temp scratch dir with a known shape so we can pin
-    /// hidden / dir / file behavior precisely.
-    fn build_walker_fixture() -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "fuzzy-tui-walker-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::create_dir_all(root.join(".hidden_dir")).unwrap();
-        std::fs::write(root.join("a.txt"), b"").unwrap();
-        std::fs::write(root.join("sub/b.txt"), b"").unwrap();
-        std::fs::write(root.join(".hidden_file"), b"").unwrap();
-        root
-    }
-
-    #[test]
-    fn walker_default_skips_hidden() {
-        let root = build_walker_fixture();
-        let opts = super::WalkerOpts { file: true, dir: false, hidden: false, follow: false };
-        let v = super::walk_files(&root, &opts).unwrap();
-        assert!(v.iter().any(|p| p.ends_with("a.txt")));
-        assert!(v.iter().any(|p| p.ends_with("b.txt")));
-        assert!(!v.iter().any(|p| p.contains(".hidden")), "got {v:?}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn walker_hidden_includes_dotfiles() {
-        let root = build_walker_fixture();
-        let opts = super::WalkerOpts { file: true, dir: false, hidden: true, follow: false };
-        let v = super::walk_files(&root, &opts).unwrap();
-        assert!(v.iter().any(|p| p.ends_with(".hidden_file")), "got {v:?}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn walker_dir_only_emits_directories() {
-        let root = build_walker_fixture();
-        let opts = super::WalkerOpts { file: false, dir: true, hidden: false, follow: false };
-        let v = super::walk_files(&root, &opts).unwrap();
-        assert!(v.iter().any(|p| p.ends_with("/sub")), "got {v:?}");
-        // No regular files emitted.
-        assert!(!v.iter().any(|p| p.ends_with("a.txt")));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn walker_file_and_dir_combined() {
-        let root = build_walker_fixture();
-        let opts = super::WalkerOpts { file: true, dir: true, hidden: false, follow: false };
-        let v = super::walk_files(&root, &opts).unwrap();
-        assert!(v.iter().any(|p| p.ends_with("/sub")));
-        assert!(v.iter().any(|p| p.ends_with("a.txt")));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1427,7 +848,9 @@ fn run_interactive(cli: &Cli) -> ExitCode {
     // input before we can decide / reverse. Otherwise stream.
     let must_slurp = cli.select_1 || cli.exit_0 || cli.sync || cli.tac;
     let (initial_inputs, input_rx) = if must_slurp {
-        let mut v = match read_input_lines(cli) {
+        let mut v = match input::read_input_lines(
+            cli.cmd.as_deref(), cli.read0, &cli.walker, &cli.walker_root,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("fuzzy-tui: failed to read input: {e}");
@@ -1440,7 +863,12 @@ fn run_interactive(cli: &Cli) -> ExitCode {
         (v, None)
     } else {
         // Stream: kick off a reader thread, hand the receiver to TUI.
-        let rx = spawn_streaming_reader(cli);
+        let rx = input::spawn_streaming_reader(
+            cli.cmd.clone(),
+            cli.read0,
+            cli.walker.clone(),
+            cli.walker_root.clone(),
+        );
         (Vec::new(), Some(rx))
     };
     let inputs = initial_inputs;
