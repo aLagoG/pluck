@@ -1,0 +1,57 @@
+# fuzz — context
+
+`cargo-fuzz` harnesses for the parsers most exposed to untrusted
+input. **Outside the workspace** because `libfuzzer-sys` requires
+nightly; that's why the root `Cargo.toml` has
+`workspace.exclude = ["fuzz"]`. `fuzz/target/` is git-ignored.
+
+## Targets
+
+| Target | Parses | Source |
+|---|---|---|
+| `pattern_parser` | extended-grammar query strings | `fuzzy_matcher::Pattern::parse` |
+| `tokenizer` | `--nth` range specs + line tokenisation | `fuzzy_matcher::{parse_range, parse_ranges, tokenize, select_fields}` |
+| `ansi_decoder` | ANSI SGR escape sequences | `fuzzy_tui::ansi::Decorated::parse` |
+| `keymap_parser` | `--bind` specs | `fuzzy_tui::keymap::{parse_key, parse_action, parse_bind_spec}` |
+
+## Setup
+
+```bash
+cargo install cargo-fuzz
+rustup install nightly
+```
+
+## Run
+
+```bash
+cd fuzz
+cargo +nightly fuzz run pattern_parser
+cargo +nightly fuzz run tokenizer
+cargo +nightly fuzz run ansi_decoder
+cargo +nightly fuzz run keymap_parser
+```
+
+Add `-- -max_total_time=60` to bound a CI run. Crash artefacts land in
+`fuzz/artifacts/<target>/`.
+
+## Pre-commit (this crate)
+
+Doesn't apply — the fuzz crate is excluded from the workspace, so
+`cargo test --workspace` skips it. When you change a fuzz target, run
+`cargo +nightly fuzz check <target>` (compiles without running) and
+optionally a 30-second `cargo +nightly fuzz run <target>` smoke pass.
+
+## Gotchas
+
+- `String::from_utf8_lossy` returns `Cow::Borrowed` for valid UTF-8.
+  In `pattern_parser.rs` we exploit this: the lossy-parse branch
+  *also* covers the valid-UTF-8 case at default options, so the UTF-8
+  branch only needs to add the *non-extended* code path. **Don't**
+  re-add a duplicate parse there.
+- `ansi_decoder.rs` is intentionally minimal: just `Decorated::parse(s)`.
+  cargo-fuzz's `fuzz_target!` macro already prevents the call from
+  being optimised out; no need for `black_box` or post-call `len()`
+  touches.
+- The fuzz crate depends on `fuzzy-tui` as a *library* (not the
+  binary). The relevant modules (`ansi`, `keymap`) are public via
+  `crates/fuzzy-tui/src/lib.rs` for exactly this reason.

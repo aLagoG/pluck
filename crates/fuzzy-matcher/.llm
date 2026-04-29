@@ -1,0 +1,66 @@
+# fuzzy-matcher — context
+
+Pure library, port of fzf's `src/algo` and friends. **Library-only by
+design**: no I/O, no CLI, no terminal. The CLI lives in `fuzzy-tui`
+and the Python bindings in `fuzzy-matcher-py`.
+
+## Module map
+
+| Module | Mirrors fzf | What |
+|---|---|---|
+| `algo` | `src/algo/algo.go` | `fuzzy_match_v1`, `fuzzy_match_v2`, `exact_match_naive`, `prefix_match`, `suffix_match`, `equal_match`, `exact_match_boundary` |
+| `chars` | `src/util/chars.go` | `Chars` — borrowed `Cow<'a, [u8]>` view, ASCII fast-path |
+| `chunk_cache` | `src/core.go` chunk machinery | `ChunkCache`, `ChunkBitmap` — substring-refinement cache for `scan_par` |
+| `matcher` | `src/core.go` | `Matcher` façade + `scan_par` parallel scan |
+| `normalize` | `src/util/util.go` | Diacritic normalisation table |
+| `pattern` | `src/pattern.go` | Extended grammar parser + per-input matcher |
+| `score` | `src/algo/algo.go` | `Scoring`, `Scheme`, char-class bonuses |
+| `slab` | `src/util/util.go` | Per-thread scratch buffers; `thread_local!` pool in `matcher` |
+| `tiebreak` | `src/result.go` | `Tiebreak`, `sort_key`, `top_k_by` heap |
+| `tokenizer` | `src/tokenizer.go` | `--nth` field selection |
+
+## Performance invariants — DON'T break
+
+- **Per-thread Slab pool.** `matcher.rs::THREAD_SLAB` reuses scratch
+  buffers across calls. New per-call allocs there crater throughput.
+- **Borrowed `Chars`.** `Chars::from_str` returns `Cow::Borrowed` for
+  ASCII input — zero alloc. `from_bytes` only allocates a `Vec<char>`
+  when non-ASCII bytes appear.
+- **`memchr2` on the V1 ASCII fast path.** SIMD-fast on SSE2 / AVX2 /
+  NEON. The `index_byte_two` bench guards this.
+- **Zero-copy ingest.** `--filter` reads into one `Vec<u8>`, validates
+  UTF-8 once, then passes `&str` slices to `scan_par`. See
+  `fuzzy-tui::input::buffer_to_lines`.
+- **Top-K heap in scan.** When `hits > HIT_CAP=5000`, we use a binary
+  heap instead of a full sort. Keeps huge match lists fast.
+- **ASCII-fast skip on V1.** `algo::fuzzy_match_v1` short-circuits the
+  `ascii_fuzzy_index` walk when input is rune-stored (already-validated
+  ASCII). See the `Algo: skip ascii_fuzzy_index` commit for the why.
+- **Chunk cache + bitmap.** `ChunkCache` caches `(chunk_idx, key) →
+  ChunkBitmap` for substring queries; `search_superset` finds a wider
+  cache entry to refine from instead of recomputing.
+
+## Initialisation gotcha
+
+Some scoring tables depend on a `Scheme` (`"default"`, `"path"`,
+`"history"`). Call `Scoring::init(scheme)` (or `Scoring::default()`)
+*before* invoking the match functions; otherwise the bonus matrix is
+empty and every match scores zero.
+
+## Tests
+
+62 unit tests + 16 integration-style tests under `tests/`. Run with
+`cargo test -p fuzzy-matcher`. New algo changes should add a parallel
+test against the upstream score in `fzf-0.72.0/`.
+
+## Benches
+
+Three criterion benches under `benches/`:
+- `ansi_parse.rs` — *not here* (it's in fuzzy-tui — that's where the
+  ANSI decoder lives).
+- `index_byte_two.rs` — guards the `memchr2` SIMD fast path.
+- `pattern_cache.rs` — guards the chunk-cache refinement search.
+- `scan.rs` — fzf's BenchmarkScan, ported.
+
+Run with `cargo bench -p fuzzy-matcher`. Compare against the prior
+run's numbers (criterion saves baselines automatically).

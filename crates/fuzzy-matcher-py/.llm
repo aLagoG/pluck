@@ -1,0 +1,88 @@
+# fuzzy-matcher-py — context
+
+PyO3 bindings for `fuzzy-matcher`. Ships as a `cdylib` named
+`fuzzy_matcher_py.so` / `.dylib` / `.pyd` that Python loads as a
+native extension. Build via `maturin`.
+
+## Layout
+
+- `Cargo.toml` — `crate-type = ["cdylib"]`, deps on `pyo3 0.22`.
+  `pyo3-build-config` in `build.rs` adds the linker flags for
+  extension-module mode.
+- `pyproject.toml` — PEP 517 build config, declares `maturin>=1.4`
+  as the backend. `module-name = "fuzzy_matcher_py"` matches the
+  `#[pymodule]` symbol in `src/lib.rs`.
+- `README.md` — quickstart pulled into the wheel metadata.
+- `src/lib.rs` — the entire binding surface, ~330 lines.
+
+## Public API (Python)
+
+```python
+import fuzzy_matcher_py as fm
+
+# Stateful matcher — owns Pattern + Scoring + Slab.
+m = fm.Matcher("'main rs$", algo="v2", case="smart", scheme="default")
+m.match_str("src/main.rs")             # → Match | None
+m.scan(["a", "b", "c"])                # → List[(int, Match)] in score order
+
+# Lower-level: parse once, match many one-at-a-time.
+p = fm.Pattern("foo bar")
+p.match_against("foo and bar")
+
+# Sort-key composition for custom orderings.
+fm.sort_key(match, line, ["chunk", "length"])
+fm.default_tiebreaks("path")           # → ["pathname", "length"]
+```
+
+`Match` carries `score`, `start`, `end`, `offsets` (Vec[(int,int)]
+— one entry per AND clause in extended mode), `positions`.
+
+Schemes: `default | path | history`. Cases: `smart | ignore |
+respect`. Algos: `v1 | v2`. Tiebreaks: `chunk | length | pathname |
+begin | end`. **Stringly-typed on purpose** — pythonic, easy to call
+without imports.
+
+## What we deliberately do NOT expose
+
+- `ChunkCache` — internal cache for `Matcher.scan_par`. The bitmap
+  API is too low-level to be useful from Python.
+- `Slab` — scratch buffer; `Pattern` owns one per instance.
+- `Scoring` — built once per `Pattern`/`Matcher`, opaque to callers.
+
+## Build
+
+```bash
+pip install maturin
+cd crates/fuzzy-matcher-py
+maturin develop --release        # local install into the active venv
+maturin build --release          # wheel under target/wheels/
+```
+
+`cargo build -p fuzzy-matcher-py --release` also produces the cdylib
+under `target/release/` if you want to skip maturin.
+
+## Pre-commit (this crate)
+
+Per the workspace rule: `cargo test -p fuzzy-matcher-py`. The crate
+is **not** in `default-members` (requires the python toolchain), so
+`cargo build` / `cargo test` from the workspace root won't touch it
+unless explicitly requested.
+
+No need to run `bench/e2e.sh` — this crate doesn't affect the
+fuzzy-tui binary's hot path.
+
+## Gotchas
+
+- `MatcherOptions` has a few fields (`delimiter`, `nth`, `phony`)
+  the binding doesn't expose. Use `..fm::MatcherOptions::default()`
+  spread when constructing — that way new clap-side fields don't
+  break us.
+- `Slab::new` takes `(usize, usize)` for explicit sizing; we use
+  `Slab::default()` which starts empty and grows on first use.
+  Don't switch to `new` without a reason.
+- `Match` doesn't derive `Clone`; PyO3's `#[pyo3(get)]` accessors
+  don't need it. If you find yourself wanting it, you probably want
+  to clone the inner field instead.
+- Schemes/case/algo/tiebreak are parsed via match-on-lowercased-str.
+  Unknown values raise `PyValueError`. **Don't** add silent
+  fallbacks — pythonic API surface should fail loudly.

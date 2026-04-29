@@ -1,0 +1,76 @@
+# fuzzy_tui — workspace context
+
+A Rust port of `junegunn/fzf` (Go) plus adjacent crates. The fzf v0.72.0
+checkout in `fzf-0.72.0/` is the reference implementation we mirror.
+
+## Layout
+
+```
+crates/
+  fuzzy-matcher/      library — the matching algorithm (V1, V2, exact, prefix, …)
+  fuzzy-tui/          hybrid lib+bin — the CLI ("fuzzy-tui") + its TUI library
+  fuzzy-matcher-py/   PyO3 cdylib — Python bindings to fuzzy-matcher
+  clap-tui/           hybrid lib+bin — drop a fuzzy TUI in front of any clap CLI
+fuzz/                 cargo-fuzz harnesses (outside workspace; requires nightly)
+bench/                e2e bench scripts + committed baseline
+fzf-0.72.0/           upstream reference (read-only)
+```
+
+`workspace.default-members` covers `fuzzy-matcher`, `fuzzy-tui`, `clap-tui`.
+The python crate and the `fuzz/` dir are deliberately excluded.
+
+## Performance posture
+
+`fuzzy-tui` beats `fzf 0.67` by **13–40 %** across `--filter` scenarios on
+a 1M-line corpus. See `ROADMAP.md` for the table. **Do not regress these
+numbers**; the wins came from many incremental optimisations (memchr ANSI
+decode, top-K heap, zero-copy ingest, borrowed `Chars`, ASCII fast-path
+skips). A single careless change can quietly erase them.
+
+## Pre-commit rule
+
+Run tests + benches **scoped to the crates you actually modified** — not
+the whole workspace. Concretely:
+
+1. `cargo test -p <crate>` for each modified crate.
+2. `cargo bench -p <crate>` for each modified crate that has benches
+   relevant to the change. Skip benches when the change is test-only or
+   doc-only inside that crate.
+3. `bash bench/e2e.sh --diff bench/baseline-100k.txt` ONLY when the
+   change touches the matcher or `fuzzy-tui`'s hot path. Skip for
+   changes inside `crates/clap-tui`, `crates/fuzzy-matcher-py`, `fuzz/`,
+   `bench/`, docs, or test-only files.
+
+If a perf regression appears, investigate before committing — don't just
+update the baseline. The 10 ms jitter the `e2e.sh` header notes is real;
+sub-30 ms scenarios can flip ratios without a real perf change.
+
+## Workflow
+
+- Small atomic commits, one logical change each.
+- `git status` before any commit — never `git add -A` blindly.
+- Tests stay green throughout; never commit a red tree.
+- New features land with at least pure-helper unit tests where the path
+  isn't TUI-driven (TUI-driven paths need PTY mocking we don't have yet).
+
+## Dependencies (pinned at workspace level)
+
+`crossterm 0.28`, `clap 4` (derive+env), `regex 1`, `memchr 2`,
+`unicode-width 0.2`, `pyo3 0.22` (extension-module + abi3-py38),
+`criterion 0.5` (html_reports), `libc 0.2`, `rayon 1`.
+
+## Quick reference
+
+| Goal | Command |
+|---|---|
+| Build everything in default-members | `cargo build` |
+| Build the python bindings | `cargo build -p fuzzy-matcher-py` |
+| Run all default-member tests | `cargo test --workspace` |
+| Run one crate's tests | `cargo test -p <crate>` |
+| ANSI decoder bench (fuzzy-tui) | `cargo bench -p fuzzy-tui --bench ansi_parse` |
+| Matcher benches | `cargo bench -p fuzzy-matcher` |
+| End-to-end vs fzf | `bash bench/e2e.sh` |
+| Coverage (text) | `bash bench/coverage.sh` |
+| Run a fuzz target | `cd fuzz && cargo +nightly fuzz run pattern_parser` |
+
+Each crate has its own `.llm` with crate-specific context.
