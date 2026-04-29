@@ -399,9 +399,12 @@ impl Pattern {
                     break;
                 } else if term.inv {
                     // Negated term did not match ⇒ AND-set is satisfied
-                    // by this term alone (with score 0).
+                    // by this term alone (with score 0). Sentinel
+                    // offset `(-1, -1)` means "no real match position";
+                    // `bounds()` and `match_with_nth` skip it instead
+                    // of treating it as a real position.
                     matched = true;
-                    offset = (0, 0);
+                    offset = (-1, -1);
                     current_score = 0;
                     continue;
                 }

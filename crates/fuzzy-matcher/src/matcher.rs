@@ -313,18 +313,26 @@ fn match_with_nth(
         let chars = Chars::from_str(&part.text);
         if let Some(mut m) = pattern.match_against(scoring, &chars, Some(slab)) {
             // Translate offsets and rune positions back into the
-            // *original* line. prefix_length is in bytes, but our
-            // tokenizer stores ASCII-safe offsets; for non-ASCII text
-            // the position is approximate (matches fzf's documented
-            // limitation for the path through Chars storage).
-            let prefix = part.prefix_length as i32;
+            // *original* line. The matcher returns rune indices into
+            // `part.text`; we need rune indices into `input`, so the
+            // shift is the rune count of `input[..prefix_length]`,
+            // not the byte count. (Previously we added `prefix_length`
+            // verbatim, which silently gave wrong positions whenever
+            // anything before the matched field was non-ASCII.)
+            let prefix_runes = input[..part.prefix_length].chars().count() as i32;
             for off in &mut m.offsets {
-                off.0 += prefix;
-                off.1 += prefix;
+                // Skip the inverted-success sentinel `(-1, -1)` so it
+                // doesn't get shifted into a real-looking position.
+                if off.0 < 0 || off.1 < 0 {
+                    continue;
+                }
+                off.0 += prefix_runes;
+                off.1 += prefix_runes;
             }
             if let Some(pos) = m.positions.as_mut() {
+                let prefix_runes_u = prefix_runes as usize;
                 for p in pos {
-                    *p += part.prefix_length;
+                    *p += prefix_runes_u;
                 }
             }
             return Some(m);
@@ -447,6 +455,44 @@ mod tests {
             .map(|(i, h)| (i, h.score))
             .collect();
         assert_eq!(serial2, cached2);
+    }
+
+    #[test]
+    fn nth_mode_translates_offsets_in_runes_not_bytes() {
+        // Regression: prefix_length was added verbatim to rune-indexed
+        // offsets, so any non-ASCII content before the matched field
+        // produced wrong positions. Here `café` is 5 bytes / 4 runes;
+        // the matched 'b' in the second comma-separated field starts at
+        // rune index 5 (byte 6) of the original line.
+        use crate::tokenizer::Delimiter;
+        let opts = MatcherOptions {
+            delimiter: Delimiter::Str(",".to_string()),
+            nth: vec![crate::tokenizer::parse_range("2").unwrap()],
+            ..MatcherOptions::default()
+        };
+        let mut m = Matcher::new("bar", opts);
+        let res = m.match_str("café,bar").expect("should match");
+        // First (and only) AND-set offset; rune indices.
+        let (start, end) = res.offsets[0];
+        assert_eq!(start, 5, "start should be rune index 5 (the 'b')");
+        assert_eq!(end, 8, "end should be rune index 8 (one past 'r')");
+    }
+
+    #[test]
+    fn nth_mode_skips_inverted_success_sentinel() {
+        // Regression for the (-1, -1) sentinel: a query like `!zzz`
+        // satisfies the AND-set via the inverted-no-match path. The
+        // sentinel offset must not be shifted into a real-looking
+        // position by the prefix translation.
+        use crate::tokenizer::Delimiter;
+        let opts = MatcherOptions {
+            delimiter: Delimiter::Str(",".to_string()),
+            nth: vec![crate::tokenizer::parse_range("2").unwrap()],
+            ..MatcherOptions::default()
+        };
+        let mut m = Matcher::new("!zzz", opts);
+        let res = m.match_str("café,bar").expect("should match (no zzz)");
+        assert_eq!(res.offsets[0], (-1, -1), "sentinel must survive translation");
     }
 
     #[test]

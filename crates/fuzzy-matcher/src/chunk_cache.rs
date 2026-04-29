@@ -18,7 +18,7 @@
 //! The cache is `Send + Sync` (internal `Mutex`) so it can be shared
 //! across rayon workers in `Matcher::scan_par_with_cache`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 /// Items per chunk. Matches upstream's `chunkSize`.
@@ -56,11 +56,28 @@ impl ChunkBitmap {
     }
 }
 
-/// Per-chunk, per-query cache.
+/// Per-chunk, per-query cache. Each chunk's entries are bounded at
+/// [`PER_CHUNK_MAX`]; oldest entries are evicted FIFO once the cap is
+/// reached so a long live-typing session doesn't accumulate every
+/// keystroke's bitmap forever.
 #[derive(Debug, Default)]
 pub struct ChunkCache {
-    inner: Mutex<HashMap<usize, HashMap<String, ChunkBitmap>>>,
+    inner: Mutex<HashMap<usize, ChunkEntries>>,
 }
+
+/// Per-chunk store: random-access lookup via the map plus an
+/// insertion-ordered queue for FIFO eviction.
+#[derive(Debug, Default)]
+struct ChunkEntries {
+    map: HashMap<String, ChunkBitmap>,
+    order: VecDeque<String>,
+}
+
+/// Soft cap on how many `(key, bitmap)` entries we retain per chunk
+/// before evicting the oldest insertion. Live-typing rarely benefits
+/// from cache entries older than the user's last few keystrokes;
+/// 64 covers any plausible refinement window.
+pub const PER_CHUNK_MAX: usize = 64;
 
 impl ChunkCache {
     pub fn new() -> Self {
@@ -96,10 +113,17 @@ impl ChunkCache {
             return;
         }
         let mut guard = self.inner.lock().unwrap();
-        guard
-            .entry(chunk_idx)
-            .or_default()
-            .insert(key.to_string(), bitmap);
+        let entries = guard.entry(chunk_idx).or_default();
+        // Inserting an existing key isn't a real insertion — just
+        // update the bitmap, leave the eviction order alone.
+        if entries.map.insert(key.to_string(), bitmap).is_none() {
+            entries.order.push_back(key.to_string());
+            while entries.order.len() > PER_CHUNK_MAX {
+                if let Some(oldest) = entries.order.pop_front() {
+                    entries.map.remove(&oldest);
+                }
+            }
+        }
     }
 
     /// Look up the exact bitmap for `(chunk_idx, key)`, if any.
@@ -108,7 +132,7 @@ impl ChunkCache {
             return None;
         }
         let guard = self.inner.lock().unwrap();
-        guard.get(&chunk_idx).and_then(|m| m.get(key)).copied()
+        guard.get(&chunk_idx).and_then(|e| e.map.get(key)).copied()
     }
 
     /// Find a previously cached bitmap whose key is a *substring* of
@@ -119,19 +143,21 @@ impl ChunkCache {
             return None;
         }
         let guard = self.inner.lock().unwrap();
-        let m = guard.get(&chunk_idx)?;
-        // Longest-first: try shorter and shorter substrings until we
-        // run out. Both prefix and suffix variants are tried so that
-        // backspace ("foob" → "foo") and append ("foo" → "foob") both
-        // benefit. (Upstream walks idx 1..len; we mirror that.)
-        let bytes = key.as_bytes();
-        for idx in 1..key.len() {
-            let prefix = &key[..key.len() - idx];
-            let suffix_off = bytes.len() - (key.len() - idx);
-            let suffix = std::str::from_utf8(&bytes[idx.min(bytes.len())..]).unwrap_or("");
-            let _ = suffix_off; // keep names clear; not used directly
+        let entries = guard.get(&chunk_idx)?;
+        // Walk in char-boundary space, longest-first, trying both
+        // prefixes and suffixes so backspace and append both hit the
+        // cache. `bounds[k]` is the byte offset where char `k` starts;
+        // bounds[bounds.len() - 1] is the byte length of `key`.
+        // Upstream walks `idx 1..len` in *byte* space which is fine
+        // for ASCII but slices mid-codepoint on non-ASCII queries.
+        let mut bounds: Vec<usize> = key.char_indices().map(|(i, _)| i).collect();
+        bounds.push(key.len());
+        let nchars = bounds.len() - 1;
+        for idx in 1..nchars {
+            let prefix = &key[..bounds[nchars - idx]];
+            let suffix = &key[bounds[idx]..];
             for substr in [prefix, suffix] {
-                if let Some(bm) = m.get(substr) {
+                if let Some(bm) = entries.map.get(substr) {
                     return Some(*bm);
                 }
             }
@@ -202,6 +228,41 @@ mod tests {
         assert!(cache.search_superset(0, "oob").is_none());
         // "ofoo" — "foo" is the suffix; expect Some.
         assert!(cache.search_superset(0, "ofoo").is_some());
+    }
+
+    #[test]
+    fn search_superset_does_not_panic_on_multibyte_query() {
+        // Regression: byte-space slicing of `key` panicked when the
+        // boundary fell mid-codepoint (e.g. shrinking "öab" by 1 byte
+        // landed inside the `ö`). Char-aware bounds keep us safe.
+        let cache = ChunkCache::new();
+        let mut bm = ChunkBitmap::default();
+        bm.set(0);
+        cache.add(0, CHUNK_SIZE, "ö", bm, 1);
+        assert!(cache.search_superset(0, "öab").is_some());
+        assert!(cache.search_superset(0, "aöb").is_none());
+        // Pure non-ASCII query, no cached substring → just shouldn't panic.
+        assert!(cache.search_superset(0, "你好世界").is_none());
+    }
+
+    #[test]
+    fn add_evicts_oldest_when_per_chunk_cap_exceeded() {
+        let cache = ChunkCache::new();
+        let bm = ChunkBitmap::default();
+        // Fill the cap, then push one more — the oldest insertion
+        // ("k0") should be gone, the newest ("kN") should be present.
+        for i in 0..PER_CHUNK_MAX + 1 {
+            cache.add(0, CHUNK_SIZE, &format!("k{i}"), bm, 1);
+        }
+        assert!(cache.lookup(0, "k0").is_none(), "oldest entry not evicted");
+        assert!(
+            cache.lookup(0, &format!("k{}", PER_CHUNK_MAX)).is_some(),
+            "newest entry missing",
+        );
+        // Re-inserting an existing key must not move it in the eviction
+        // queue (no spurious eviction of unrelated entries).
+        cache.add(0, CHUNK_SIZE, &format!("k{}", PER_CHUNK_MAX / 2), bm, 1);
+        assert!(cache.lookup(0, "k1").is_some(), "non-evicted entry vanished");
     }
 
     #[test]
