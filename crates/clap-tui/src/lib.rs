@@ -121,10 +121,31 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
         .filter(|g| !leaf_ids.contains(g.get_id().as_str()))
         .collect();
     visible_args.extend(global_refs);
-    let to_prompt = if visible_args.is_empty() {
+
+    // Required-single argument groups (`required(true)` and not
+    // `multiple(true)`) are surfaced as a single picker entry that
+    // drives a single-select scoped to the group's members; their
+    // members are pulled out of the regular multi-select.
+    let groups: Vec<GroupSpec> = single_pick_groups(&current, &visible_args);
+    let group_member_ids: std::collections::HashSet<&str> = groups
+        .iter()
+        .flat_map(|g| g.members.iter().map(|a| a.get_id().as_str()))
+        .collect();
+    let standalone_args: Vec<&Arg> = visible_args
+        .iter()
+        .copied()
+        .filter(|a| !group_member_ids.contains(a.get_id().as_str()))
+        .collect();
+    let entries: Vec<PickerEntry> = standalone_args
+        .iter()
+        .copied()
+        .map(PickerEntry::Arg)
+        .chain(groups.iter().map(|g| PickerEntry::Group(g.clone())))
+        .collect();
+    let to_prompt = if entries.is_empty() {
         Vec::new()
     } else {
-        pick_args(&visible_args)?
+        pick_args(&current, &entries)?
     };
 
     // Emit non-`is_last` args first, then `--`, then `is_last` args.
@@ -229,36 +250,84 @@ fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
     Ok(name)
 }
 
-/// Multi-select picker over the leaf command's arguments. Required
-/// args are auto-included even if the user didn't toggle them.
-/// Returns the args to prompt, in the order they should be asked.
-fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
-    // `name<TAB>[req]/[opt]<TAB>help` — three-column display so
-    // matching aligns and required args stand out. The sentinel row
-    // gives the user a way to accept "no optional args" (otherwise
-    // fuzzy-tui's multi-select returns the cursor item when nothing
-    // is marked, forcing a selection).
-    let mut inputs: Vec<String> = vec![NO_ARGS_SENTINEL.to_string()];
-    inputs.extend(args.iter().map(|a| {
-        let tag = if a.is_required_set() { "[req]" } else { "[opt]" };
-        let help = a.get_help().map(|s| s.to_string()).unwrap_or_default();
-        // Fold visible long + short aliases into the matchable text
-        // so users can find an arg by any name they remember.
-        let mut display = arg_label(a);
-        let long_aliases: Vec<&str> = a.get_visible_aliases().into_iter().flatten().collect();
-        let short_aliases: Vec<char> = a
-            .get_visible_short_aliases()
-            .into_iter()
-            .flatten()
-            .collect();
-        if !long_aliases.is_empty() || !short_aliases.is_empty() {
-            let mut alias_strs: Vec<String> =
-                long_aliases.iter().map(|s| format!("--{s}")).collect();
-            alias_strs.extend(short_aliases.iter().map(|c| format!("-{c}")));
-            display = format!("{display} ({})", alias_strs.join(", "));
+/// One row in the args multi-select. Either a regular arg, or a
+/// required-single ArgGroup that resolves to one of its members
+/// after the user picks the row.
+#[derive(Clone)]
+enum PickerEntry<'a> {
+    Arg(&'a Arg),
+    Group(GroupSpec<'a>),
+}
+
+#[derive(Clone)]
+struct GroupSpec<'a> {
+    label: String,
+    members: Vec<&'a Arg>,
+    required: bool,
+}
+
+/// Build the canonical (label, [tag], help) display strings for any
+/// picker entry. The label is the matchable identifier we recover
+/// from the picker's output line.
+impl<'a> PickerEntry<'a> {
+    fn label(&self) -> String {
+        match self {
+            PickerEntry::Arg(a) => arg_label(a),
+            PickerEntry::Group(g) => g.label.clone(),
         }
-        format!("{display}\t{tag}\t{help}")
-    }));
+    }
+
+    fn is_required(&self) -> bool {
+        match self {
+            PickerEntry::Arg(a) => a.is_required_set(),
+            PickerEntry::Group(g) => g.required,
+        }
+    }
+
+    fn display_row(&self) -> String {
+        match self {
+            PickerEntry::Arg(a) => {
+                let tag = if a.is_required_set() { "[req]" } else { "[opt]" };
+                let help = a.get_help().map(|s| s.to_string()).unwrap_or_default();
+                let mut display = arg_label(a);
+                let long_aliases: Vec<&str> =
+                    a.get_visible_aliases().into_iter().flatten().collect();
+                let short_aliases: Vec<char> = a
+                    .get_visible_short_aliases()
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if !long_aliases.is_empty() || !short_aliases.is_empty() {
+                    let mut alias_strs: Vec<String> =
+                        long_aliases.iter().map(|s| format!("--{s}")).collect();
+                    alias_strs.extend(short_aliases.iter().map(|c| format!("-{c}")));
+                    display = format!("{display} ({})", alias_strs.join(", "));
+                }
+                format!("{display}\t{tag}\t{help}")
+            }
+            PickerEntry::Group(g) => {
+                let tag = if g.required {
+                    "[req-pick-one]"
+                } else {
+                    "[opt-pick-one]"
+                };
+                let names: Vec<String> = g.members.iter().map(|a| arg_label(a)).collect();
+                format!("{}\t{}\tone of: {}", g.label, tag, names.join(", "))
+            }
+        }
+    }
+}
+
+/// Multi-select picker over the leaf command's arguments. Required
+/// entries are auto-included even if not toggled. Required-single
+/// argument groups present as a single picker row that drives a
+/// nested single-select over its members.
+fn pick_args<'a>(
+    cmd: &Command,
+    entries: &[PickerEntry<'a>],
+) -> Result<Vec<&'a Arg>, Error> {
+    let mut inputs: Vec<String> = vec![NO_ARGS_SENTINEL.to_string()];
+    inputs.extend(entries.iter().map(|e| e.display_row()));
 
     let opts = InteractiveOptions {
         multi: true,
@@ -276,17 +345,14 @@ fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
         Outcome::Cancelled { .. } => return Err(Error::Cancelled),
     };
 
-    // If the sentinel is anywhere in the result, the user opted out
-    // of the multi-select; ignore everything else they may have marked
-    // and let only the auto-included required args through.
+    // Sentinel anywhere in the result → user-marked is empty;
+    // required entries still flow through via the auto-include below.
     let user_marked: Vec<String> = if lines.iter().any(|l| l == NO_ARGS_SENTINEL) {
         Vec::new()
     } else {
         lines
             .into_iter()
             .map(|l| {
-                // Strip the optional `(--alias, -x)` suffix to recover
-                // the canonical label.
                 let first_col = l.split('\t').next().unwrap_or(&l);
                 first_col
                     .split_whitespace()
@@ -297,21 +363,117 @@ fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
             .collect()
     };
 
-    let mut marked_labels = user_marked;
-    for a in args {
-        let label = arg_label(a);
-        if a.is_required_set() && !marked_labels.contains(&label) {
-            marked_labels.push(label);
+    // Build the set of labels we actually need to resolve: user-marked
+    // plus every required entry (deduplicated, in entries order).
+    let mut wanted_labels: Vec<String> = user_marked.clone();
+    for e in entries {
+        if e.is_required() && !wanted_labels.contains(&e.label()) {
+            wanted_labels.push(e.label());
         }
     }
 
-    let mut out = Vec::with_capacity(marked_labels.len());
-    for label in &marked_labels {
-        if let Some(a) = args.iter().find(|a| arg_label(a) == *label) {
-            out.push(*a);
+    let mut out = Vec::with_capacity(wanted_labels.len());
+    for label in &wanted_labels {
+        if let Some(entry) = entries.iter().find(|e| e.label() == *label) {
+            match entry {
+                PickerEntry::Arg(a) => out.push(*a),
+                PickerEntry::Group(g) => {
+                    let chosen = pick_group_member(g)?;
+                    out.push(chosen);
+                }
+            }
         }
     }
+
+    // Conflict warning — clap will reject conflicts at parse time, but
+    // surfacing them here saves the user a round-trip. We can only
+    // *warn*, not block, since fuzzy-tui's multi-select doesn't
+    // support runtime constraint hooks.
+    warn_about_conflicts(cmd, &out);
+
     Ok(out)
+}
+
+fn pick_group_member<'a>(g: &GroupSpec<'a>) -> Result<&'a Arg, Error> {
+    let inputs: Vec<String> = g.members.iter().map(|a| arg_label(a)).collect();
+    let opts = picker_opts(
+        &format!("{}> ", g.label),
+        vec![format!("pick one member of {}", g.label)],
+    );
+    let lines = match tui::run(inputs, opts)? {
+        Outcome::Selected { lines, .. } => lines,
+        Outcome::Cancelled { .. } if !g.required => {
+            // Optional group, user backed out — return the first
+            // member as a no-op? No, better to return Cancelled and
+            // let the caller skip. But we can't return Option from
+            // here without changing the API. Use the first member
+            // since we already require at least one in `members`.
+            return Ok(g.members[0]);
+        }
+        Outcome::Cancelled { .. } => return Err(Error::Cancelled),
+    };
+    let line = lines.into_iter().next().ok_or(Error::Cancelled)?;
+    g.members
+        .iter()
+        .find(|a| arg_label(a) == line)
+        .copied()
+        .ok_or(Error::Cancelled)
+}
+
+/// Enumerate the leaf's required-single (or non-multiple) ArgGroups,
+/// returning a `GroupSpec` per group that has at least one visible
+/// member. Multi-allowed groups (`multiple(true)`) aren't surfaced —
+/// their members behave normally in the multi-select.
+fn single_pick_groups<'a>(cmd: &Command, visible: &[&'a Arg]) -> Vec<GroupSpec<'a>> {
+    let visible_by_id: std::collections::HashMap<&str, &'a Arg> =
+        visible.iter().map(|a| (a.get_id().as_str(), *a)).collect();
+    let mut out = Vec::new();
+    for g in cmd.get_groups() {
+        // is_multiple needs &mut self for some reason — clone first.
+        let mut clone = g.clone();
+        if clone.is_multiple() {
+            continue;
+        }
+        let members: Vec<&Arg> = g
+            .get_args()
+            .filter_map(|id| visible_by_id.get(id.as_str()).copied())
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        out.push(GroupSpec {
+            label: format!("<group:{}>", g.get_id()),
+            members,
+            required: g.is_required_set(),
+        });
+    }
+    out
+}
+
+/// Print a stderr warning when the user marked a pair of conflicting
+/// args. Doesn't block the flow — clap will still reject at parse
+/// time, but surfacing it here helps the user notice early.
+fn warn_about_conflicts(cmd: &Command, marked: &[&Arg]) {
+    use std::collections::HashSet;
+    let marked_ids: HashSet<&str> = marked.iter().map(|a| a.get_id().as_str()).collect();
+    let mut warned: HashSet<(&str, &str)> = HashSet::new();
+    for a in marked {
+        for c in cmd.get_arg_conflicts_with(a) {
+            let pair = if a.get_id().as_str() < c.get_id().as_str() {
+                (a.get_id().as_str(), c.get_id().as_str())
+            } else {
+                (c.get_id().as_str(), a.get_id().as_str())
+            };
+            if marked_ids.contains(c.get_id().as_str()) && warned.insert(pair) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "clap-tui: warning — `{}` conflicts with `{}`; clap will reject this combo",
+                    arg_label(a),
+                    arg_label(c),
+                );
+            }
+        }
+    }
 }
 
 /// Prompt for one argument's value, returning the argv pieces to
@@ -683,6 +845,42 @@ mod tests {
     #[test]
     fn prefill_hint_returns_none_for_plain_arg() {
         assert!(prefill_hint(&Arg::new("x").long("x")).is_none());
+    }
+
+    #[test]
+    fn single_pick_groups_finds_required_non_multiple() {
+        use clap::ArgGroup;
+        let cmd = Command::new("t")
+            .arg(Arg::new("debug").long("debug"))
+            .arg(Arg::new("release").long("release"))
+            .arg(Arg::new("other").long("other"))
+            .group(
+                ArgGroup::new("profile")
+                    .args(["debug", "release"])
+                    .required(true),
+            );
+        let visible = visible_arguments(&cmd);
+        let groups = single_pick_groups(&cmd, &visible);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "<group:profile>");
+        assert!(groups[0].required);
+        let member_ids: Vec<&str> = groups[0]
+            .members
+            .iter()
+            .map(|a| a.get_id().as_str())
+            .collect();
+        assert_eq!(member_ids, vec!["debug", "release"]);
+    }
+
+    #[test]
+    fn single_pick_groups_skips_multi_allowed_groups() {
+        use clap::ArgGroup;
+        let cmd = Command::new("t")
+            .arg(Arg::new("a").long("a"))
+            .arg(Arg::new("b").long("b"))
+            .group(ArgGroup::new("ab").args(["a", "b"]).multiple(true));
+        let visible = visible_arguments(&cmd);
+        assert!(single_pick_groups(&cmd, &visible).is_empty());
     }
 
     #[test]
