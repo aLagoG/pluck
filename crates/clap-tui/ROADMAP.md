@@ -149,6 +149,20 @@ What's left worth doing next, ranked by correctness-per-effort:
 
 The runtime API is now feature-complete for ~90 % of real-world clap CLIs.
 
+## Internal hardening — deferred from the deep-review pass
+
+- **`wants_interactive` argv collision** (`src/lib.rs`). The current
+  predicate scans every argv token for literal `--interactive` or
+  `-i` with no awareness of `--`, `=`, or that the previous token
+  might consume a value. So `mycli --tag --interactive` (where
+  `--tag` takes a value) wrongly enters interactive mode, and
+  `mycli ls -- -i` (positional file named `-i`) does too. Fix:
+  stop scanning at the first `--`, and either delegate to a real
+  clap parse pass or accept only when the flag appears as the
+  first non-program token. Worth doing once a downstream CLI hits it
+  in real life — until then, document that the host CLI must not
+  define an arg named `interactive` / `i`.
+
 ---
 
 ## Detailed plan: history persistence

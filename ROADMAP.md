@@ -57,3 +57,35 @@ cache shape.
   pickers that drive fuzzy-tui externally — niche but high ceiling.
 
 Everything else from the original gap list has shipped.
+
+## Internal hardening — deferred from the deep-review pass
+
+Issues surfaced during the codebase review that are real but not
+worth blocking on. Pick them up when convenient.
+
+- **Per-thread `Slab` never shrinks** (`crates/fuzzy-matcher/src/matcher.rs`,
+  `slab.rs`). The `THREAD_SLAB` `thread_local!` only resizes upward
+  in `ensure_v2`. One outsized line on a long-lived rayon worker
+  pool keeps multi-MB buffers resident on every worker forever.
+  Fix: cap the slab and fall back to per-call alloc above the cap,
+  or expose `Slab::shrink_to(target)` and call it after each
+  `scan_par_with_cache` if the high-water mark is far above the
+  working set. Needs measurement to pick the cap.
+
+- **`u16` truncation in `chars::trim_length` and `tiebreak::sort_key`**
+  (`crates/fuzzy-matcher/src/chars.rs:217`, `tiebreak.rs`). `(N as
+  usize - …) as u16` silently wraps when the trimmed line exceeds
+  65 535 chars (huge log records, JSON blobs). Cached value drives
+  tiebreaks → produces nonsense ordering. Fix: return `usize` from
+  `trim_length` and saturate at the call sites with
+  `u16::try_from(n).unwrap_or(u16::MAX)`. Touches a few hot paths
+  so worth a dedicated bench check.
+
+- **`read_command_lines` / `read_command_bytes` slurp entire stdout
+  into RAM** (`crates/fuzzy-tui/src/input.rs:80-101`). `--cmd 'find /'`
+  with `--sync` / `--filter` / `--tac` will OOM on large filesystems.
+  The naive fix (`spawn` + `read_to_end` instead of `output()`)
+  doesn't help in practice — both block on the same syscall and are
+  equally Ctrl-C-able. Real fix is a refactor: feed lines into the
+  matcher *as they arrive* in `--filter` mode rather than after
+  collection. Significant work; defer until someone hits it.
