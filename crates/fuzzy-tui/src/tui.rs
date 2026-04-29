@@ -17,6 +17,16 @@
 //! make room, and clear those rows on exit. This keeps the user's
 //! prior shell output visible.
 
+mod geom;
+mod io_helpers;
+mod theme;
+
+pub use geom::{BorderStyle, Insets, PreviewWindow};
+use geom::PreviewPlacement;
+pub use theme::Theme;
+use geom::{clear_row, split_for_preview, Geom};
+use io_helpers::{cleanup, compute_top, open_tty_writer, suspend_to_shell, MouseGuard, RawGuard, TitleGuard};
+
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -28,12 +38,12 @@ use crate::keymap::{Key, KeyAction};
 use crossterm::{
     cursor,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
     style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
-    terminal::{self, Clear, ClearType, ScrollUp},
-    ExecutableCommand, QueueableCommand,
+    terminal::{self, ScrollUp},
+    QueueableCommand,
 };
 
 use fuzzy_matcher::{
@@ -43,122 +53,6 @@ use fuzzy_matcher::{
 
 const DEFAULT_HEIGHT: u16 = 20;
 
-/// Whitespace inset on each side of an area. All values in
-/// rows/columns; right/left are columns, top/bottom are rows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Insets {
-    pub top: u16,
-    pub right: u16,
-    pub bottom: u16,
-    pub left: u16,
-}
-
-/// Border style. `None` means no border drawn at all (zero rows/cols
-/// consumed). Other styles consume one row top + bottom and one col
-/// left + right.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BorderStyle {
-    None,
-    Sharp,
-    Rounded,
-    Bold,
-    Double,
-}
-
-impl BorderStyle {
-    /// `(top_left, top, top_right, vert, bot_left, bot, bot_right)`
-    /// for the box-drawing characters.
-    fn glyphs(self) -> Option<[char; 7]> {
-        match self {
-            BorderStyle::None => None,
-            BorderStyle::Sharp => Some(['┌', '─', '┐', '│', '└', '─', '┘']),
-            BorderStyle::Rounded => Some(['╭', '─', '╮', '│', '╰', '─', '╯']),
-            BorderStyle::Bold => Some(['┏', '━', '┓', '┃', '┗', '━', '┛']),
-            BorderStyle::Double => Some(['╔', '═', '╗', '║', '╚', '═', '╝']),
-        }
-    }
-
-    fn rows(self) -> u16 {
-        if self.glyphs().is_some() { 1 } else { 0 }
-    }
-}
-
-/// Where the preview pane sits relative to the result list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewPlacement {
-    Right,
-    Left,
-    Up,
-    Down,
-}
-
-/// How big the preview pane is, expressed as a fraction of the
-/// available area or a fixed cell count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewSize {
-    /// Percentage of the inner area (1..=99).
-    Percent(u16),
-    /// Fixed number of rows (for Up/Down) or columns (for Left/Right).
-    Cells(u16),
-}
-
-/// Parsed `--preview-window` spec.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PreviewWindow {
-    pub placement: PreviewPlacement,
-    pub size: PreviewSize,
-}
-
-impl Default for PreviewWindow {
-    fn default() -> Self {
-        Self {
-            placement: PreviewPlacement::Right,
-            size: PreviewSize::Percent(50),
-        }
-    }
-}
-
-impl PreviewWindow {
-    /// Parse `[POSITION][:SIZE]`, e.g. `right:50%`, `down:10`,
-    /// `left`, `:30%`. Default position is `right`, default size 50%.
-    pub fn parse(spec: &str) -> Result<Self, String> {
-        let mut placement = PreviewPlacement::Right;
-        let mut size = PreviewSize::Percent(50);
-        let (pos, sz) = match spec.split_once(':') {
-            Some((p, s)) => (p, Some(s)),
-            None => (spec, None),
-        };
-        let pos = pos.trim();
-        if !pos.is_empty() {
-            placement = match pos.to_ascii_lowercase().as_str() {
-                "right" => PreviewPlacement::Right,
-                "left" => PreviewPlacement::Left,
-                "up" | "top" => PreviewPlacement::Up,
-                "down" | "bottom" => PreviewPlacement::Down,
-                other => return Err(format!("unknown position {other:?}")),
-            };
-        }
-        if let Some(s) = sz {
-            let s = s.trim();
-            if let Some(pct) = s.strip_suffix('%') {
-                let n: u16 = pct.parse().map_err(|e| format!("invalid percent {s:?}: {e}"))?;
-                if !(1..=99).contains(&n) {
-                    return Err(format!("preview size {n}% must be between 1 and 99"));
-                }
-                size = PreviewSize::Percent(n);
-            } else {
-                let n: u16 = s.parse().map_err(|e| format!("invalid size {s:?}: {e}"))?;
-                if n == 0 {
-                    return Err("preview size must be > 0".into());
-                }
-                size = PreviewSize::Cells(n);
-            }
-        }
-        Ok(Self { placement, size })
-    }
-}
-
-/// How the status line is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoMode {
     /// Status on its own row (default).
@@ -169,174 +63,10 @@ pub enum InfoMode {
     Hidden,
 }
 
-/// Visual accents used by the TUI. Mirrors fzf's `--color` token set,
-/// trimmed to the ones we currently render.
-#[derive(Debug, Clone, Copy)]
-pub struct Theme {
-    /// Default foreground (used as a fallback wherever we don't have a
-    /// more specific token).
-    pub fg: Color,
-    /// Default background.
-    pub bg: Color,
-    /// Prompt prefix color.
-    pub prompt: Color,
-    /// Status / info line color.
-    pub info: Color,
-    /// Foreground for matched runes inside hits.
-    pub hl: Color,
-    /// Marker glyph (`*`) shown in front of marked items.
-    pub marker: Color,
-    /// Pointer glyph (`>`) shown in front of the cursor item.
-    pub pointer: Color,
-    /// Header text color.
-    pub header: Color,
-    /// Color of the user's current query characters.
-    pub query: Color,
-    /// Color of the leading column (gutter) where the pointer/marker live.
-    pub gutter: Color,
-    /// Border / scrollbar / separator color.
-    pub border: Color,
-    /// Foreground of the *selected* row's text (overrides `fg` when
-    /// the cursor is on it).
-    pub fg_plus: Color,
-    /// Background of the selected row.
-    pub bg_plus: Color,
-    /// Highlight color on the selected row.
-    pub hl_plus: Color,
-    /// Color used for "disabled" UI bits (e.g. `--phony` indicator).
-    pub disabled: Color,
-}
-
-impl Theme {
-    pub const DARK: Theme = Theme {
-        fg: Color::Reset,
-        bg: Color::Reset,
-        prompt: Color::Cyan,
-        info: Color::Yellow,
-        hl: Color::Red,
-        marker: Color::Magenta,
-        pointer: Color::Cyan,
-        header: Color::Cyan,
-        query: Color::Reset,
-        gutter: Color::Reset,
-        border: Color::DarkGrey,
-        fg_plus: Color::Reset,
-        bg_plus: Color::Reset,
-        hl_plus: Color::Red,
-        disabled: Color::DarkGrey,
-    };
-
-    pub const LIGHT: Theme = Theme {
-        fg: Color::Reset,
-        bg: Color::Reset,
-        prompt: Color::Blue,
-        info: Color::DarkYellow,
-        hl: Color::DarkRed,
-        marker: Color::DarkMagenta,
-        pointer: Color::Blue,
-        header: Color::Blue,
-        query: Color::Reset,
-        gutter: Color::Reset,
-        border: Color::Grey,
-        fg_plus: Color::Reset,
-        bg_plus: Color::Reset,
-        hl_plus: Color::DarkRed,
-        disabled: Color::Grey,
-    };
-
-    pub const NO_COLOR: Theme = Theme {
-        fg: Color::Reset,
-        bg: Color::Reset,
-        prompt: Color::Reset,
-        info: Color::Reset,
-        hl: Color::Reset,
-        marker: Color::Reset,
-        pointer: Color::Reset,
-        header: Color::Reset,
-        query: Color::Reset,
-        gutter: Color::Reset,
-        border: Color::Reset,
-        fg_plus: Color::Reset,
-        bg_plus: Color::Reset,
-        hl_plus: Color::Reset,
-        disabled: Color::Reset,
-    };
-
-    /// Apply a `key:color,key:color` override list on top of a base theme.
-    /// Unknown keys are silently ignored — fzf does the same and it
-    /// matters when users carry over an `--color` from a newer fzf.
-    pub fn apply_overrides(mut self, spec: &str) -> Self {
-        for part in spec.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let Some((key, val)) = part.split_once(':') else {
-                continue;
-            };
-            let Some(color) = parse_color(val.trim()) else {
-                continue;
-            };
-            match key.trim() {
-                "fg" => self.fg = color,
-                "bg" => self.bg = color,
-                "prompt" => self.prompt = color,
-                "info" | "spinner" => self.info = color,
-                "hl" => self.hl = color,
-                "hl+" => self.hl_plus = color,
-                "fg+" => self.fg_plus = color,
-                "bg+" => self.bg_plus = color,
-                "marker" => self.marker = color,
-                "pointer" => self.pointer = color,
-                "header" => self.header = color,
-                "query" => self.query = color,
-                "gutter" => self.gutter = color,
-                "border" | "scrollbar" | "separator" | "label" => self.border = color,
-                "disabled" => self.disabled = color,
-                _ => {}
-            }
-        }
-        self
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_color_handles_named_and_numeric() {
-        assert_eq!(parse_color("red"), Some(Color::DarkRed));
-        assert_eq!(parse_color("brightred"), Some(Color::Red));
-        assert_eq!(parse_color("12"), Some(Color::AnsiValue(12)));
-        assert_eq!(parse_color("default"), Some(Color::Reset));
-        assert_eq!(parse_color("nonsense"), None);
-    }
-
-    #[test]
-    fn theme_apply_overrides_replaces_only_named_tokens() {
-        let t = Theme::DARK.apply_overrides("prompt:red,info:42,bogus:cyan");
-        assert!(matches!(t.prompt, Color::DarkRed));
-        assert!(matches!(t.info, Color::AnsiValue(42)));
-        assert!(matches!(t.hl, Color::Red)); // unchanged from DARK
-    }
-
-    #[test]
-    fn preview_window_parses_variants() {
-        let w = PreviewWindow::parse("right:50%").unwrap();
-        assert_eq!(w.placement, PreviewPlacement::Right);
-        assert_eq!(w.size, PreviewSize::Percent(50));
-        let w = PreviewWindow::parse("down:10").unwrap();
-        assert_eq!(w.placement, PreviewPlacement::Down);
-        assert_eq!(w.size, PreviewSize::Cells(10));
-        let w = PreviewWindow::parse("left").unwrap();
-        assert_eq!(w.placement, PreviewPlacement::Left);
-        assert_eq!(w.size, PreviewSize::Percent(50));
-        assert!(PreviewWindow::parse("right:0%").is_err());
-        assert!(PreviewWindow::parse("right:200%").is_err());
-        assert!(PreviewWindow::parse("nope:50%").is_err());
-    }
-
     #[test]
     fn shell_quote_handles_quotes() {
         assert_eq!(shell_quote("foo"), "'foo'");
@@ -390,36 +120,6 @@ mod tests {
     }
 }
 
-fn parse_color(name: &str) -> Option<Color> {
-    // ANSI 16 + a couple of common fzf aliases.
-    let c = match name.to_ascii_lowercase().as_str() {
-        "default" | "reset" | "-1" => Color::Reset,
-        "black" => Color::Black,
-        "red" => Color::DarkRed,
-        "green" => Color::DarkGreen,
-        "yellow" => Color::DarkYellow,
-        "blue" => Color::DarkBlue,
-        "magenta" => Color::DarkMagenta,
-        "cyan" => Color::DarkCyan,
-        "white" => Color::Grey,
-        "brightblack" | "darkgrey" | "darkgray" => Color::DarkGrey,
-        "brightred" => Color::Red,
-        "brightgreen" => Color::Green,
-        "brightyellow" => Color::Yellow,
-        "brightblue" => Color::Blue,
-        "brightmagenta" => Color::Magenta,
-        "brightcyan" => Color::Cyan,
-        "brightwhite" => Color::White,
-        s => {
-            // Numeric: "9" → Color::AnsiValue(9).
-            if let Ok(n) = s.parse::<u8>() {
-                return Some(Color::AnsiValue(n));
-            }
-            return None;
-        }
-    };
-    Some(c)
-}
 
 pub struct InteractiveOptions {
     pub matcher_opts: MatcherOptions,
@@ -1969,66 +1669,6 @@ fn render_preview<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Resu
     Ok(())
 }
 
-/// Tear down the TUI's terminal customisations, raise SIGTSTP so
-/// the kernel suspends us, and rebuild the customisations on resume.
-/// Mirrors what most readline programs do for Ctrl-Z.
-fn suspend_to_shell<W: Write>(
-    tty: &mut W,
-    had_mouse: bool,
-    top: u16,
-    height: u16,
-) -> io::Result<()> {
-    cleanup(tty, top, height)?;
-    if had_mouse {
-        let _ = tty.execute(DisableMouseCapture);
-    }
-    terminal::disable_raw_mode()?;
-    tty.queue(cursor::Show)?;
-    tty.flush()?;
-
-    // Hand control back to the shell. The kernel suspends us until a
-    // SIGCONT (typically `fg`) wakes us up.
-    unsafe {
-        libc::raise(libc::SIGTSTP);
-    }
-
-    // Resumed. Re-arm everything in the same order `run` did.
-    terminal::enable_raw_mode()?;
-    if had_mouse {
-        tty.execute(EnableMouseCapture)?;
-    }
-    tty.queue(terminal::ScrollUp(height))?;
-    tty.flush()?;
-    Ok(())
-}
-
-/// Top row of the TUI pane (so it sits flush against the bottom of
-/// the terminal). Recomputed on resize so the pane stays anchored.
-fn compute_top(height: u16) -> io::Result<u16> {
-    let (_, rows) = terminal::size()?;
-    Ok(rows.saturating_sub(height))
-}
-
-/// Resolved layout rectangles for one render pass.
-struct Geom {
-    /// Outer pane (after applying margin) — where the border is drawn.
-    pane_top: u16,
-    pane_left: u16,
-    pane_width: u16,
-    pane_height: u16,
-    /// List sub-rect within the inner area. When no preview is
-    /// configured this equals the inner area.
-    list_top: u16,
-    list_left: u16,
-    list_width: u16,
-    list_height: u16,
-    /// Preview sub-rect; zero-sized when no preview is configured.
-    preview_top: u16,
-    preview_left: u16,
-    preview_width: u16,
-    preview_height: u16,
-}
-
 fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
     let (cols, _) = terminal::size()?;
     let m = state.margin;
@@ -2080,51 +1720,6 @@ fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
 /// Split a rectangle for the preview pane. Returns
 /// `(list_top, list_left, list_w, list_h, preview_top, preview_left,
 /// preview_w, preview_h)`. Reserves one separator row/column.
-fn split_for_preview(
-    top: u16, left: u16, w: u16, h: u16, win: PreviewWindow,
-) -> (u16, u16, u16, u16, u16, u16, u16, u16) {
-    let along_horizontal = matches!(
-        win.placement,
-        PreviewPlacement::Right | PreviewPlacement::Left
-    );
-    let total = if along_horizontal { w } else { h };
-    let preview = match win.size {
-        PreviewSize::Percent(p) => (total as u32 * p as u32 / 100) as u16,
-        PreviewSize::Cells(n) => n.min(total.saturating_sub(1)),
-    }
-    .max(1)
-    .min(total.saturating_sub(1));
-    let list_main = total.saturating_sub(preview).saturating_sub(1); // 1 for separator
-
-    match win.placement {
-        PreviewPlacement::Right => (
-            top, left, list_main, h,
-            top, left + list_main + 1, preview, h,
-        ),
-        PreviewPlacement::Left => (
-            top, left + preview + 1, list_main, h,
-            top, left, preview, h,
-        ),
-        PreviewPlacement::Down => (
-            top, left, w, list_main,
-            top + list_main + 1, left, w, preview,
-        ),
-        PreviewPlacement::Up => (
-            top + preview + 1, left, w, list_main,
-            top, left, w, preview,
-        ),
-    }
-}
-
-/// Clear `width` columns at `(col, row)` and leave the cursor parked
-/// at `(col, row)`. We can't use `Clear(CurrentLine)` once we have
-/// margins or borders since it would erase content outside the pane.
-fn clear_row<W: Write>(out: &mut W, col: u16, row: u16, width: u16) -> io::Result<()> {
-    out.queue(cursor::MoveTo(col, row))?;
-    out.queue(Print(" ".repeat(width as usize)))?;
-    out.queue(cursor::MoveTo(col, row))?;
-    Ok(())
-}
 
 /// Draw the border box around the pane area.
 fn draw_border<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Result<()> {
@@ -2170,85 +1765,4 @@ fn draw_border<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Result<
     out.queue(Print(br))?;
     out.queue(ResetColor)?;
     Ok(())
-}
-
-fn cleanup<W: Write>(out: &mut W, top: u16, height: u16) -> io::Result<()> {
-    for row in 0..height {
-        out.queue(cursor::MoveTo(0, top + row))?;
-        out.queue(Clear(ClearType::CurrentLine))?;
-    }
-    out.queue(cursor::MoveTo(0, top))?;
-    out.queue(cursor::Show)?;
-    out.flush()
-}
-
-// ---------------------------------------------------------------------------
-// TTY plumbing
-// ---------------------------------------------------------------------------
-
-/// Open a writable handle to the controlling TTY. We avoid stdout
-/// because the user pipes input in on stdin, and we want the result of
-/// the selection on stdout.
-fn open_tty_writer() -> io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .read(true)
-        .open("/dev/tty")
-}
-
-/// RAII wrapper that puts the terminal into raw mode and restores it
-/// on drop, even if a panic propagates through the loop.
-struct RawGuard;
-
-impl RawGuard {
-    fn enter() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for RawGuard {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-/// RAII wrapper for the terminal window title (OSC 0). On enter we
-/// set the title to `name`; on drop we clear it. There's no portable
-/// way to query and restore the prior title, so "clear" is the best
-/// we can do — most terminals will fall back to their default
-/// (e.g. the shell process name).
-struct TitleGuard;
-
-impl TitleGuard {
-    fn set<W: Write>(out: &mut W, name: &str) -> io::Result<Self> {
-        write!(out, "\x1b]0;{name}\x07")?;
-        out.flush()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TitleGuard {
-    fn drop(&mut self) {
-        let _ = std::io::stderr().write_all(b"\x1b]0;\x07");
-    }
-}
-
-/// RAII wrapper for mouse capture. Disable on drop so the terminal
-/// stops swallowing pointer events when we exit.
-struct MouseGuard;
-
-impl MouseGuard {
-    fn enter<W: Write>(out: &mut W) -> io::Result<Self> {
-        out.execute(EnableMouseCapture)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for MouseGuard {
-    fn drop(&mut self) {
-        // Best effort — write directly to stderr so we don't depend on
-        // the original handle still being open.
-        let _ = std::io::stderr().execute(DisableMouseCapture);
-    }
 }
