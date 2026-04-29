@@ -14,3 +14,18 @@ name = "fuzzy_matcher"
 memchr = { workspace = true }
 rayon = { workspace = true }
 regex = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "index_byte_two"
+harness = false
+
+[[bench]]
+name = "pattern_cache"
+harness = false
+
+[[bench]]
+name = "scan"
+harness = false

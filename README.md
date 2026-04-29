@@ -107,6 +107,22 @@ cargo test                        # unit + parity (fuzzy-matcher)
 ./target/release/fuzzy-tui --filter 'foo | bar' < some_file
 ```
 
+## Benchmarks
+
+Criterion harnesses in `crates/*/benches/`. Mirror fzf's
+`Benchmark{IndexByteTwo,WithCache,NextAnsiEscapeSequence}` plus an
+end-to-end scan over synthetic 10k/100k-line corpora.
+
+```sh
+cargo bench                              # all four
+cargo bench --bench index_byte_two       # SIMD memchr2 vs naive loop
+cargo bench --bench pattern_cache        # cached vs uncached chunk cache
+cargo bench --bench scan                 # end-to-end Matcher::scan_par
+cargo bench --bench ansi_parse           # ANSI decoder vs regex baseline
+```
+
+Pass `-- --quick` for a fast smoke run.
+
 ## Library example (Rust)
 
 ```rust
