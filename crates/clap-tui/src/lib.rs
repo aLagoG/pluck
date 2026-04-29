@@ -87,8 +87,16 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
     let mut argv: Vec<String> = vec![program];
 
     // Walk the command tree, picking nested subcommands as we go.
+    // `inherited_globals` collects every ancestor's `is_global_set`
+    // arg so the leaf picker shows them too.
+    let mut inherited_globals: Vec<Arg> = Vec::new();
     let mut current = cmd;
     loop {
+        for a in current.get_arguments() {
+            if a.is_global_set() && !matches!(a.get_id().as_str(), "help" | "version") {
+                inherited_globals.push(a.clone());
+            }
+        }
         let subs: Vec<&Command> = visible_subcommands(&current);
         if subs.is_empty() {
             break;
@@ -102,8 +110,17 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
         current = next;
     }
 
-    // Multi-select which args to provide; required ones auto-include.
-    let visible_args = visible_arguments(&current);
+    // Multi-select over the leaf command's own args plus any
+    // globals inherited from ancestors. Globals come last visually
+    // (display_order keeps the leaf's own ordering intact).
+    let mut visible_args = visible_arguments(&current);
+    let leaf_ids: std::collections::HashSet<&str> =
+        visible_args.iter().map(|a| a.get_id().as_str()).collect();
+    let global_refs: Vec<&Arg> = inherited_globals
+        .iter()
+        .filter(|g| !leaf_ids.contains(g.get_id().as_str()))
+        .collect();
+    visible_args.extend(global_refs);
     let to_prompt = if visible_args.is_empty() {
         Vec::new()
     } else {
