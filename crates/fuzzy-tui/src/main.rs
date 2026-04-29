@@ -976,6 +976,7 @@ fn run_interactive(cli: &Cli) -> ExitCode {
                 }
             },
             preview_cmd: cli.preview.clone(),
+            preview_provider: None,
             preview_window: match tui::PreviewWindow::parse(&cli.preview_window) {
                 Ok(v) => v,
                 Err(e) => {

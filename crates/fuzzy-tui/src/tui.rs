@@ -121,6 +121,12 @@ mod tests {
 }
 
 
+/// In-process preview source. Called synchronously every time the
+/// cursor lands on a new line; the returned string is shown in the
+/// preview pane verbatim. Wrap with `std::sync::Arc` so callers can
+/// share state across the closure and the surrounding program.
+pub type PreviewProvider = std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 pub struct InteractiveOptions {
     pub matcher_opts: MatcherOptions,
     pub initial_query: String,
@@ -178,6 +184,12 @@ pub struct InteractiveOptions {
     /// the cursor item (shell-quoted) and the output is shown in a
     /// side pane.
     pub preview_cmd: Option<String>,
+    /// Optional in-process preview source. Called synchronously with
+    /// the cursor item; the returned string is shown in the preview
+    /// pane. Useful when the preview is cheap to compute (e.g.
+    /// rendering pre-built help text) and avoids the cost of forking
+    /// a shell per cursor move. Takes precedence over `preview_cmd`.
+    pub preview_provider: Option<PreviewProvider>,
     /// Where the preview pane sits and how big it is.
     pub preview_window: PreviewWindow,
     /// Loaded query history (oldest first). The
@@ -229,6 +241,7 @@ impl Default for InteractiveOptions {
             bindings: Vec::new(),
             expect_keys: Vec::new(),
             preview_cmd: None,
+            preview_provider: None,
             preview_window: PreviewWindow::default(),
             history: Vec::new(),
             input_rx: None,
@@ -334,6 +347,7 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.bindings = opts.bindings.into_iter().collect();
     state.expect_keys = opts.expect_keys;
     state.preview_cmd = opts.preview_cmd;
+    state.preview_provider = opts.preview_provider;
     state.preview_window = opts.preview_window;
     state.history = opts.history;
     state.search_disabled = opts.search_disabled;
@@ -529,6 +543,8 @@ struct State {
     expect_keys: Vec<Key>,
     /// Optional preview command template.
     preview_cmd: Option<String>,
+    /// Optional in-process preview source (see `InteractiveOptions`).
+    preview_provider: Option<PreviewProvider>,
     /// Preview pane placement + size.
     preview_window: PreviewWindow,
     /// Async preview state. Carries the line_idx the worker is
@@ -623,6 +639,7 @@ impl State {
             bindings: std::collections::HashMap::new(),
             expect_keys: Vec::new(),
             preview_cmd: None,
+            preview_provider: None,
             preview_window: PreviewWindow::default(),
             preview: AsyncPreview::default(),
             history: Vec::new(),
@@ -1118,7 +1135,7 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
 
     // Render the preview pane (if any) before computing list rows so
     // any errors short-circuit before we touch the list.
-    if state.preview_cmd.is_some() {
+    if state.preview_cmd.is_some() || state.preview_provider.is_some() {
         render_preview(out, state, &geom)?;
     }
 
@@ -1514,11 +1531,43 @@ struct AsyncPreview {
     child: Option<std::process::Child>,
 }
 
-/// Re-arm the preview if the cursor has moved to a new line. Kills
-/// the prior child and spawns a fresh one in a worker thread; the
-/// thread streams the child's stdout into `state.preview.buffer` so
-/// the render loop can show partial output as it arrives.
+/// In-process preview path: invoke `provider` with the cursor item
+/// and stash the returned string in the preview buffer. No worker
+/// thread, no child process. Caches by `line_idx` so we don't re-run
+/// the closure on every render — only when the cursor moves.
+fn refresh_preview_provider(state: &mut State, provider: &PreviewProvider) {
+    if state.hits.is_empty() {
+        state.preview = AsyncPreview::default();
+        return;
+    }
+    let line_idx = state.hits[state.cursor].line_idx;
+    if state.preview.for_idx == Some(line_idx) {
+        return;
+    }
+    let item = state.inputs[line_idx].clone();
+    let body = provider(&item);
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(body));
+    state.preview = AsyncPreview {
+        for_idx: Some(line_idx),
+        buffer,
+        child: None,
+    };
+}
+
+/// Re-arm the preview if the cursor has moved to a new line.
+///
+/// Two backends:
+/// - `preview_provider` (in-process closure) — called synchronously,
+///   result stored verbatim. Takes precedence when both are set.
+/// - `preview_cmd` (shell template) — kills the prior child and
+///   spawns a fresh one in a worker thread; the thread streams the
+///   child's stdout into `state.preview.buffer` so the render loop
+///   can show partial output as it arrives.
 fn refresh_preview(state: &mut State) {
+    if let Some(provider) = state.preview_provider.clone() {
+        refresh_preview_provider(state, &provider);
+        return;
+    }
     let Some(template) = state.preview_cmd.as_deref() else { return };
     if state.hits.is_empty() {
         // Tear down any in-flight preview.
@@ -1692,7 +1741,7 @@ fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
     // Split the inner area for the preview pane.
     let (list_top, list_left, list_width, list_height,
          preview_top, preview_left, preview_width, preview_height) =
-        if state.preview_cmd.is_some() {
+        if state.preview_cmd.is_some() || state.preview_provider.is_some() {
             split_for_preview(
                 inner_top, inner_left, inner_width, inner_height,
                 state.preview_window,

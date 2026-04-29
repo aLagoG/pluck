@@ -50,7 +50,7 @@ use crossterm::{
     QueueableCommand,
 };
 use fuzzy_tui::input::{walk_files, WalkerOpts};
-use fuzzy_tui::tui::{self, InteractiveOptions, Outcome, Theme};
+use fuzzy_tui::tui::{self, InteractiveOptions, Outcome, PreviewWindow, Theme};
 
 /// Knobs the caller can tweak without touching every prompt site.
 /// Construct via `Config::default()` and override fields as needed:
@@ -72,6 +72,10 @@ pub struct Config {
     pub walker_follow: bool,
     /// Visual theme used by every picker. Defaults to `Theme::DARK`.
     pub theme: Theme,
+    /// Where the preview pane (used to show clap `--help` text on the
+    /// subcommand picker) sits. Defaults to `PreviewWindow::default()`
+    /// — a 50% right-side pane.
+    pub preview_window: PreviewWindow,
 }
 
 impl Default for Config {
@@ -81,6 +85,7 @@ impl Default for Config {
             walker_hidden: false,
             walker_follow: false,
             theme: Theme::DARK,
+            preview_window: PreviewWindow::default(),
         }
     }
 }
@@ -228,7 +233,7 @@ fn run_inner(cmd: Command) -> Result<Vec<String>, Error> {
         if subs.is_empty() {
             break;
         }
-        let picked = pick_subcommand(&subs)?;
+        let picked = pick_subcommand(&current, &subs)?;
         argv.push(picked.to_string());
         let next = current
             .find_subcommand(&picked)
@@ -341,14 +346,14 @@ fn picker_opts(prompt: &str, headers: Vec<String>) -> InteractiveOptions {
 }
 
 /// Show a fuzzy picker over `subs` and return the selected name.
-fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
+/// `parent` is the enclosing command, captured into the preview
+/// closure so the side pane can render `--help` for whichever
+/// subcommand the cursor is hovering over.
+fn pick_subcommand(parent: &Command, subs: &[&Command]) -> Result<String, Error> {
     let inputs: Vec<String> = subs
         .iter()
         .map(|sc| {
             let about = sc.get_about().map(|s| s.to_string()).unwrap_or_default();
-            // Fold visible aliases into the matchable text so typing
-            // an alias still finds the command. Display layout:
-            // `name (alias1, alias2)\tabout`
             let aliases: Vec<&str> = sc.get_visible_aliases().collect();
             let display = if aliases.is_empty() {
                 sc.get_name().to_string()
@@ -359,24 +364,43 @@ fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
         })
         .collect();
 
-    let opts = picker_opts(
-        "subcommand> ",
-        vec!["pick a subcommand (Esc cancels)".to_string()],
-    );
+    // Clone the parent into the closure so it outlives this call —
+    // PreviewProvider is `'static + Send + Sync`.
+    let parent_owned = parent.clone();
+    let provider: tui::PreviewProvider = std::sync::Arc::new(move |line: &str| {
+        let name = canonical_label(line);
+        let mut sub = match parent_owned.find_subcommand(&name) {
+            Some(sc) => sc.clone(),
+            None => return format!("(no help: subcommand `{name}` not found)"),
+        };
+        sub.render_help().to_string()
+    });
+
+    let opts = InteractiveOptions {
+        preview_provider: Some(provider),
+        preview_window: with_config(|c| c.preview_window),
+        ..picker_opts(
+            "subcommand> ",
+            vec!["pick a subcommand (Esc cancels) — preview shows --help".to_string()],
+        )
+    };
     let lines = match tui::run(inputs, opts)? {
         Outcome::Selected { lines, .. } => lines,
         Outcome::Cancelled { .. } => return Err(Error::Cancelled),
     };
     let line = lines.into_iter().next().ok_or(Error::Cancelled)?;
-    // First column may be `name (alias1, alias2)` — strip the parens
-    // suffix to recover the canonical name.
-    let first_col = line.split('\t').next().unwrap_or(&line);
-    let name = first_col
+    Ok(canonical_label(&line))
+}
+
+/// Strip the optional `\tabout` suffix and `(alias, …)` parens from
+/// a picker output line to recover the canonical first token.
+fn canonical_label(line: &str) -> String {
+    let first_col = line.split('\t').next().unwrap_or(line);
+    first_col
         .split_whitespace()
         .next()
         .unwrap_or(first_col)
-        .to_string();
-    Ok(name)
+        .to_string()
 }
 
 /// One row in the args multi-select. Either a regular arg, or a
