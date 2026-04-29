@@ -101,6 +101,12 @@ fn build_pattern_opts(
 }
 
 /// A single match result.
+///
+/// `start`/`end` reflect the *first* matched term's offsets (the
+/// common single-term case). For extended-mode queries with multiple
+/// AND clauses, every clause's offsets are also available via
+/// `offsets` — needed by `sort_key` to derive Chunk/Begin/End/Pathname
+/// tiebreaks correctly.
 #[pyclass]
 #[derive(Clone)]
 struct Match {
@@ -111,6 +117,8 @@ struct Match {
     #[pyo3(get)]
     end: i32,
     #[pyo3(get)]
+    offsets: Vec<(i32, i32)>,
+    #[pyo3(get)]
     positions: Option<Vec<usize>>,
 }
 
@@ -118,17 +126,19 @@ struct Match {
 impl Match {
     fn __repr__(&self) -> String {
         format!(
-            "Match(score={}, start={}, end={}, positions={:?})",
-            self.score, self.start, self.end, self.positions
+            "Match(score={}, start={}, end={}, offsets={:?}, positions={:?})",
+            self.score, self.start, self.end, self.offsets, self.positions
         )
     }
 }
 
 fn pattern_match_to_match(m: fm::PatternMatch) -> Match {
+    let (start, end) = m.offsets.first().copied().unwrap_or((-1, -1));
     Match {
         score: m.score,
-        start: m.offsets.first().map_or(-1, |o| o.0),
-        end: m.offsets.first().map_or(-1, |o| o.1),
+        start,
+        end,
+        offsets: m.offsets,
         positions: m.positions,
     }
 }
@@ -188,12 +198,7 @@ impl Matcher {
 
     /// Score a single line. Returns `None` for no match.
     fn match_str(&mut self, input: &str) -> Option<Match> {
-        self.inner.match_str(input).map(|m| Match {
-            score: m.score,
-            start: m.offsets.first().map_or(-1, |o| o.0),
-            end: m.offsets.first().map_or(-1, |o| o.1),
-            positions: m.positions,
-        })
+        self.inner.match_str(input).map(pattern_match_to_match)
     }
 
     /// Score a list of lines in parallel. Returns a list of
@@ -278,14 +283,11 @@ fn sort_key(m: &Match, line: &str, tiebreaks: Vec<String>) -> PyResult<Vec<u16>>
         .map(|s| parse_tiebreak(s))
         .collect::<PyResult<Vec<_>>>()?;
     // Reconstruct a PatternMatch enough for sort_key — only score and
-    // offsets are read.
+    // offsets are read. We carry every clause's offsets (not just the
+    // first) so multi-clause extended-mode matches sort like fzf does.
     let pm = fm::PatternMatch {
         score: m.score,
-        offsets: if m.start >= 0 && m.end >= 0 {
-            vec![(m.start, m.end)]
-        } else {
-            Vec::new()
-        },
+        offsets: m.offsets.clone(),
         positions: m.positions.clone(),
     };
     Ok(fm::sort_key(m.score, &pm, line, &tbs))

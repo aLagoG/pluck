@@ -73,9 +73,15 @@ impl Decorated {
                     }
                 }
                 Some(_) => {
-                    // Lone ESC + one following byte. Stash as a 2-byte
-                    // zero-width decoration (matches prior behaviour).
-                    let end = esc + 2;
+                    // Lone ESC followed by some non-`[` byte. Consume
+                    // ESC + the following *char* (which may be multi-
+                    // byte UTF-8) and record the pair as one zero-width
+                    // decoration.
+                    let next_len = line[esc + 1..]
+                        .chars()
+                        .next()
+                        .map_or(0, |c| c.len_utf8());
+                    let end = esc + 1 + next_len;
                     out.decorations
                         .push((visible_runes, line[esc..end].to_string()));
                     i = end;
@@ -167,5 +173,18 @@ mod tests {
         let d = Decorated::parse("a\x1b]b");
         assert_eq!(d.visible, "ab");
         assert_eq!(d.decorations, vec![(1, "\x1b]".to_string())]);
+    }
+
+    #[test]
+    fn lone_escape_before_multibyte_utf8_does_not_panic() {
+        // Regression: the memchr rewrite assumed `esc + 2` was a char
+        // boundary, but the byte after ESC can be the start of a
+        // multi-byte codepoint. Slicing into the middle of one panics.
+        let d = Decorated::parse("\x1b€");
+        // The € survives as visible text; the ESC + nothing-final is
+        // dropped entirely (the lone-ESC arm consumes the next char as
+        // part of the decoration if there is one).
+        assert_eq!(d.visible, "");
+        assert_eq!(d.decorations, vec![(0, "\x1b€".to_string())]);
     }
 }
