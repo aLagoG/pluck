@@ -1,0 +1,16 @@
+# fuzzy-tui --filter end-to-end wall time
+# corpus: 100000 lines, deterministic (seed 0)
+# best of 3 runs
+# vs fzf 0.67.0 (Homebrew)
+
+scenario                         ours       fzf        ratio   
+--------                         ----       ---        -----   
+fuzzy abc                        0.02s      0.02s      1.00x   
+fuzzy no-match                   0.01s      0.01s      1.00x   
+fuzzy broad e                    0.05s      0.05s      1.00x   
+exact abc                        0.01s      0.01s      1.00x   
+prefix ^abc                      0.01s      0.01s      1.00x   
+suffix abc$                      0.01s      0.01s      1.00x   
+AND foo bar                      0.01s      0.01s      1.00x   
+OR  abc | def                    0.02s      0.03s      0.67x   
+negate !abc                      0.07s      0.07s      1.00x   

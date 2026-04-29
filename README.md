@@ -109,19 +109,35 @@ cargo test                        # unit + parity (fuzzy-matcher)
 
 ## Benchmarks
 
-Criterion harnesses in `crates/*/benches/`. Mirror fzf's
-`Benchmark{IndexByteTwo,WithCache,NextAnsiEscapeSequence}` plus an
-end-to-end scan over synthetic 10k/100k-line corpora.
+Two layers:
+
+**Criterion** harnesses in `crates/*/benches/` for hot-path units —
+mirrors fzf's `Benchmark{IndexByteTwo,WithCache,NextAnsiEscapeSequence}`
+plus an end-to-end matcher scan over synthetic 10k/100k corpora.
 
 ```sh
 cargo bench                              # all four
 cargo bench --bench index_byte_two       # SIMD memchr2 vs naive loop
 cargo bench --bench pattern_cache        # cached vs uncached chunk cache
-cargo bench --bench scan                 # end-to-end Matcher::scan_par
+cargo bench --bench scan                 # Matcher::scan_par_with_cache
 cargo bench --bench ansi_parse           # ANSI decoder vs regex baseline
 ```
 
-Pass `-- --quick` for a fast smoke run.
+**End-to-end script** at `bench/e2e.sh` for regression detection —
+runs the actual binary under `/usr/bin/time -p`, side-by-side with
+fzf if installed:
+
+```sh
+bench/e2e.sh                                       # print comparison
+bench/e2e.sh --save bench/baseline-100k.txt        # snapshot a baseline
+bench/e2e.sh --diff bench/baseline-100k.txt        # diff vs snapshot
+BENCH_LINES=1000000 bench/e2e.sh                   # bigger corpus, less noise
+```
+
+Use the criterion benches to chase microsecond-scale changes
+(allocation, dispatch). Use `e2e.sh` to verify a code change didn't
+break the wall-time numbers users will actually feel — the committed
+`bench/baseline-100k.txt` is the reference point.
 
 ## Library example (Rust)
 
