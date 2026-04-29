@@ -199,12 +199,28 @@ where
 /// flags, and visual theme. Other knobs (animation, mouse, etc.)
 /// inherit from fuzzy-tui's `InteractiveOptions::default`.
 pub fn run_with_config(cmd: Command, config: Config) -> Result<Vec<String>, Error> {
-    ACTIVE_CONFIG.with(|c| *c.borrow_mut() = config);
-    let result = run_inner(cmd);
-    // Always reset, even on error, so leftover state doesn't leak
-    // into a subsequent call (e.g. test harnesses, REPL hosts).
-    ACTIVE_CONFIG.with(|c| *c.borrow_mut() = Config::default());
-    result
+    // RAII guard ensures we restore the default config even if
+    // `run_inner` panics — otherwise stale config from a panicked
+    // call would silently bleed into the next invocation on this
+    // thread (test harnesses, REPL hosts, anything that catches the
+    // unwind).
+    let _guard = ConfigGuard::set(config);
+    run_inner(cmd)
+}
+
+struct ConfigGuard;
+
+impl ConfigGuard {
+    fn set(config: Config) -> Self {
+        ACTIVE_CONFIG.with(|c| *c.borrow_mut() = config);
+        Self
+    }
+}
+
+impl Drop for ConfigGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONFIG.with(|c| *c.borrow_mut() = Config::default());
+    }
 }
 
 fn run_inner(cmd: Command) -> Result<Vec<String>, Error> {
@@ -253,7 +269,7 @@ fn run_inner(cmd: Command) -> Result<Vec<String>, Error> {
             }
         }
 
-        match pick_subcommand(&current, &subs) {
+        match pick_subcommand(&subs) {
             Ok(name) => {
                 let child = current
                     .find_subcommand(&name)
@@ -278,7 +294,16 @@ fn run_inner(cmd: Command) -> Result<Vec<String>, Error> {
 
 /// Args picker + value prompts, with re-entry into the picker if any
 /// value prompt cancels. Returns the argv pieces to append.
+///
+/// Esc semantics:
+/// - In the args picker: pop one level (back to subcommand picker).
+/// - In a value prompt: re-show the args picker so the user can
+///   re-mark without restarting.
+/// - In a value prompt *immediately after* re-entering from a prior
+///   value-prompt cancel: treat as "back up entirely" and propagate.
+///   Otherwise a user who keeps cancelling could loop forever.
 fn args_loop(leaf: &Command, globals: &[Arg]) -> Result<Vec<String>, Error> {
+    let mut last_was_value_cancel = false;
     loop {
         let entries = build_entries(leaf, globals);
         if entries.is_empty() {
@@ -291,10 +316,13 @@ fn args_loop(leaf: &Command, globals: &[Arg]) -> Result<Vec<String>, Error> {
         };
         match prompt_all_values(&chosen) {
             Ok(pieces) => return Ok(pieces),
-            // A cancelled value prompt drops the whole batch and
-            // re-shows the args picker, so the user can re-mark
-            // without having to abort + restart.
-            Err(Error::Cancelled) => continue,
+            Err(Error::Cancelled) if last_was_value_cancel => {
+                return Err(Error::Cancelled);
+            }
+            Err(Error::Cancelled) => {
+                last_was_value_cancel = true;
+                continue;
+            }
             Err(e) => return Err(e),
         }
     }
@@ -415,10 +443,9 @@ fn picker_opts(prompt: &str, headers: Vec<String>) -> InteractiveOptions {
 }
 
 /// Show a fuzzy picker over `subs` and return the selected name.
-/// `parent` is the enclosing command, captured into the preview
-/// closure so the side pane can render `--help` for whichever
-/// subcommand the cursor is hovering over.
-fn pick_subcommand(parent: &Command, subs: &[&Command]) -> Result<String, Error> {
+/// `--help` text is pre-rendered for every subcommand and exposed
+/// through the preview pane so the user can read it as they navigate.
+fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
     let inputs: Vec<String> = subs
         .iter()
         .map(|sc| {
@@ -433,16 +460,23 @@ fn pick_subcommand(parent: &Command, subs: &[&Command]) -> Result<String, Error>
         })
         .collect();
 
-    // Clone the parent into the closure so it outlives this call —
-    // PreviewProvider is `'static + Send + Sync`.
-    let parent_owned = parent.clone();
+    // Pre-render `--help` for every subcommand once — the closure
+    // then becomes a hashmap lookup. The previous implementation
+    // re-cloned the parent `Command` and re-rendered help on every
+    // cursor move, which gets expensive for deep clap trees (each
+    // `Command::clone` recursively clones every nested arg + parser).
+    let mut help_by_name: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(subs.len());
+    for sc in subs {
+        let mut sub = (*sc).clone();
+        help_by_name.insert(sc.get_name().to_string(), sub.render_help().to_string());
+    }
     let provider: tui::PreviewProvider = std::sync::Arc::new(move |line: &str| {
         let name = canonical_label(line);
-        let mut sub = match parent_owned.find_subcommand(&name) {
-            Some(sc) => sc.clone(),
-            None => return format!("(no help: subcommand `{name}` not found)"),
-        };
-        sub.render_help().to_string()
+        match help_by_name.get(&name) {
+            Some(h) => h.clone(),
+            None => format!("(no help: subcommand `{name}` not found)"),
+        }
     });
 
     let opts = InteractiveOptions {
@@ -600,8 +634,12 @@ fn pick_args<'a>(
             match entry {
                 PickerEntry::Arg(a) => out.push(*a),
                 PickerEntry::Group(g) => {
-                    let chosen = pick_group_member(g)?;
-                    out.push(chosen);
+                    // `None` = optional group, user backed out of the
+                    // inner picker — skip silently. `Err(Cancelled)`
+                    // on a required group bubbles all the way up.
+                    if let Some(chosen) = pick_group_member(g)? {
+                        out.push(chosen);
+                    }
                 }
             }
         }
@@ -616,7 +654,12 @@ fn pick_args<'a>(
     Ok(out)
 }
 
-fn pick_group_member<'a>(g: &GroupSpec<'a>) -> Result<&'a Arg, Error> {
+/// Drive the inner single-select picker for one ArgGroup. Returns
+/// `Ok(Some(arg))` when the user picked a member, `Ok(None)` when
+/// the user backed out of an *optional* group (caller skips the
+/// entry entirely), or `Err(Cancelled)` when they backed out of a
+/// *required* group (caller propagates).
+fn pick_group_member<'a>(g: &GroupSpec<'a>) -> Result<Option<&'a Arg>, Error> {
     let inputs: Vec<String> = g.members.iter().map(|a| arg_label(a)).collect();
     let opts = picker_opts(
         &format!("{}> ", g.label),
@@ -624,14 +667,7 @@ fn pick_group_member<'a>(g: &GroupSpec<'a>) -> Result<&'a Arg, Error> {
     );
     let lines = match tui::run(inputs, opts)? {
         Outcome::Selected { lines, .. } => lines,
-        Outcome::Cancelled { .. } if !g.required => {
-            // Optional group, user backed out — return the first
-            // member as a no-op? No, better to return Cancelled and
-            // let the caller skip. But we can't return Option from
-            // here without changing the API. Use the first member
-            // since we already require at least one in `members`.
-            return Ok(g.members[0]);
-        }
+        Outcome::Cancelled { .. } if !g.required => return Ok(None),
         Outcome::Cancelled { .. } => return Err(Error::Cancelled),
     };
     let line = lines.into_iter().next().ok_or(Error::Cancelled)?;
@@ -639,6 +675,7 @@ fn pick_group_member<'a>(g: &GroupSpec<'a>) -> Result<&'a Arg, Error> {
         .iter()
         .find(|a| arg_label(a) == line)
         .copied()
+        .map(Some)
         .ok_or(Error::Cancelled)
 }
 
@@ -741,13 +778,19 @@ fn prompt_for_arg(arg: &Arg) -> Result<Option<Vec<String>>, Error> {
         ArgAction::Append => {
             let mut out = Vec::new();
             loop {
-                let v = read_line(&format!(
-                    "{label}{hint_suffix} (Enter on empty line to stop): "
-                ))?;
-                if v.is_empty() {
-                    break;
+                // Esc inside an Append loop means "stop adding,
+                // keep what we have collected so far" — not "cancel
+                // the whole batch". Without this, a user 5 entries
+                // deep who hits Esc loses every prior value.
+                let prompt = format!(
+                    "{label}{hint_suffix} (Enter on empty / Esc to stop): "
+                );
+                match read_line(&prompt) {
+                    Ok(v) if v.is_empty() => break,
+                    Ok(v) => out.extend(arg_with_value(arg, v)),
+                    Err(Error::Cancelled) => break,
+                    Err(e) => return Err(e),
                 }
-                out.extend(arg_with_value(arg, v));
             }
             return Ok(if out.is_empty() { None } else { Some(out) });
         }
