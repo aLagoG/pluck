@@ -108,8 +108,8 @@ when shipping a feature so the diff shows the gap closing.
 | Show `get_about` in subcommand picker | ✅ | |
 | Show `get_help` in args multi-select | ✅ | |
 | `[required; default: X; env $V=Y]` prefill hint | ✅ | Appended to every value prompt. |
-| `--help` preview pane | ❌ | Could render `cmd.render_help()` (or `render_long_help()`) in fuzzy-tui's preview pane. |
-| Cancel-back navigation | ❌ | Esc in the args picker aborts entirely; should bounce back to the subcommand picker. |
+| `--help` preview pane | ✅ | Subcommand picker drives a fuzzy-tui `PreviewProvider` closure that calls `cmd.find_subcommand(name).render_help().to_string()`. Pane placement configurable via `Config::preview_window`. |
+| Cancel-back navigation | ✅ | Esc pops one level: value prompt → re-show args picker; args picker → parent subcommand picker; subcommand picker (non-root) → grandparent; root → cancel. |
 | Re-edit loop on parse failure | ✅ | `clap_tui::run_with_retry(cmd, cfg, parser)` re-enters the picker when clap rejects the assembled argv. |
 | Recap before dispatch | ❌ | Could echo the assembled argv and require Enter to confirm. |
 
@@ -142,11 +142,181 @@ when shipping a feature so the diff shows the gap closing.
 What's left worth doing next, ranked by correctness-per-effort:
 
 1. **`get_value_delimiter()`** — small, fixes `--items=a,b,c` style.
-2. **`render_help()` preview pane** — wire `cmd.render_help().to_string()` to fuzzy-tui's `preview_cmd` (write to a temp file and `cat`); makes the picker much more discoverable.
-3. **`is_arg_required_else_help_set()`** — block accept on a leaf with zero args when this is set.
-4. **Cancel-back navigation** — restructure `run_inner` from a linear walk to a small navigation stack so Esc pops one level.
-5. **`get_aliases()` (hidden too)** — fold even hidden aliases into the matchable text so power-user shortcuts still work.
-6. **History persistence** — needs path management + a small format; would let a power user just hit Enter to repeat the last invocation.
-7. **`derive(Interactive)` proc-macro** — only worth doing if attribute hints (custom walker root per arg, etc.) become genuinely necessary.
+2. **`is_arg_required_else_help_set()`** — block accept on a leaf with zero args when this is set.
+3. **`get_aliases()` (hidden too)** — fold even hidden aliases into the matchable text so power-user shortcuts still work.
+4. **History persistence** — see detailed plan below.
+5. **`derive(Interactive)` proc-macro** — see detailed plan below.
 
-The runtime API is now feature-complete for ~85 % of real-world clap CLIs.
+The runtime API is now feature-complete for ~90 % of real-world clap CLIs.
+
+---
+
+## Detailed plan: history persistence
+
+**Status:** ❌ not implemented. Effort: **M** (~200 lines, half day, plus a privacy-policy decision).
+
+### Goal
+
+Persist accepted invocations per program so a power user can hit Enter on a `<recent>` row in the subcommand picker to replay last time's pick — and so an "undo to recent state" workflow becomes trivial.
+
+### Storage
+
+- Path: `${XDG_CACHE_HOME:-$HOME/.cache}/clap-tui/<program>.history`. Use `program = cmd.get_name()` (sanitised — replace `/` with `-`).
+- Format: append-only JSONL, one line per accepted invocation. First line is a schema marker so we can ignore unknown formats forever:
+
+  ```jsonl
+  {"v": 1}
+  {"ts": 1735000000, "argv": ["myapp", "build", "--release"]}
+  {"ts": 1735000123, "argv": ["myapp", "test", "--filter", "io"]}
+  ```
+
+- Cap at ~200 entries. When the file grows past ~250 lines, rewrite truncated to the last 200.
+- Concurrent writes: rely on `O_APPEND` atomicity for sub-PIPE_BUF writes (POSIX guarantee). Each entry is a single `write(2)` call. Skip Windows for v1.
+
+### UI integration
+
+- On entering `run_inner`, read the history (best-effort: any IO error → empty list).
+- Dedupe by argv (latest occurrence wins), keep the last 5 unique entries.
+- Prepend them to the *root* subcommand picker as rows: `<recent: build --release>\trecent invocation`.
+- When the user picks a `<recent: …>` row, parse the argv-tail back, skip the rest of the picker flow, and return the argv directly.
+- After `run_with_retry` succeeds, append the accepted argv to the history file.
+
+### Privacy policy
+
+- **Default off.** Argvs may contain secrets (`--token`, `--password`, `--api-key`, `--ssh-key`).
+- New `Config::history_enabled: bool` (default `false`). When `false`, both read and write are no-ops.
+- When enabled, also support a `Config::history_skip_args: Vec<String>` denylist (default: `["token", "password", "secret", "key", "auth", "credential"]`). If any chosen arg's id contains a denylist substring (case-insensitive), the entry is *not* persisted; we surface a one-line stderr note explaining why.
+- Document the file path + privacy posture in the crate-level rustdoc and in `clap-tui-demo --help`.
+
+### Files
+
+- New: `crates/clap-tui/src/history.rs` (~150 lines). Public surface: `read(program)` → `Vec<HistoryEntry>`, `append(program, argv)`, `prune(program, max)`. Uses `std::fs` + a hand-rolled JSON serialiser (avoids pulling `serde_json` for a 2-field record).
+- `crates/clap-tui/src/lib.rs`: ~50 lines to integrate (read at picker-start, prepend rows, intercept `<recent>` selections, append after `run_with_retry`).
+- `crates/clap-tui/src/main.rs` (demo): toggle `history_enabled = true` so the demo shows the feature.
+- ROADMAP.md: flip the row to ✅ + update %.
+
+### Test plan
+
+- Unit tests in `history.rs` for the serialiser/deserialiser round-trip, the prune-to-200 logic, and the denylist filtering. All using a `tempfile`-style scratch path so we don't touch the real XDG cache.
+- No integration test for the picker-prepended rows (needs PTY).
+
+### Risks / open questions
+
+- **Schema versioning.** The `{"v": 1}` header lets us drop unknown formats; bumping to v2 would mean writing a new file + ignoring the old. Acceptable.
+- **Cross-host argv portability.** A `cargo build --target=x86_64-...` recorded on Linux would replay on macOS as a path that doesn't exist. We replay verbatim and let clap reject if invalid; user gets re-edit loop via `run_with_retry`.
+- **Denylist coverage.** Substring match is dumb but fast; users with custom secret-flag names need to extend `history_skip_args`. Document this.
+
+---
+
+## Detailed plan: `derive(Interactive)` proc-macro
+
+**Status:** ❌ not implemented. Effort: **L** (~500 lines, 1–2 days, plus ongoing maintenance).
+
+### Goal
+
+Let users opt into per-arg overrides that the runtime API can't see (because clap doesn't carry custom attributes), via a derive macro that reads `#[interactive(...)]` attributes:
+
+```rust
+#[derive(Parser, Interactive)]
+struct Cli {
+    /// Picker walks /etc instead of the default `./`.
+    #[interactive(walker_root = "/etc")]
+    config: PathBuf,
+
+    /// Custom value source — picker calls this function to populate
+    /// the list. Signature: `fn() -> Vec<String>`.
+    #[interactive(value_source = git_branches)]
+    branch: String,
+
+    /// Skip this arg in the picker entirely (still parsed normally
+    /// from the command line).
+    #[interactive(skip)]
+    debug_only: bool,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+fn main() {
+    let cli = Cli::interactive_or_parse();
+}
+
+fn git_branches() -> Vec<String> {
+    /* `git branch --format='%(refname:short)' | …` */
+}
+```
+
+### Required runtime API change
+
+`Config` is currently global (one walker root for all args). The macro needs *per-arg* overrides, so the runtime API must grow:
+
+```rust
+pub struct Config {
+    // …existing globals…
+    pub per_arg: std::collections::HashMap<String, ArgConfig>,
+}
+
+#[derive(Default)]
+pub struct ArgConfig {
+    /// Override `Config::walker_root` for this arg.
+    pub walker_root: Option<PathBuf>,
+    /// Replace the picker's value source entirely.
+    pub value_source: Option<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
+    /// Skip this arg from the multi-select.
+    pub skip: bool,
+}
+```
+
+`prompt_for_arg` and `walker_for_hint` consult `per_arg.get(arg.get_id().as_str())` before falling back to globals. Mostly a 30-line addition.
+
+### Macro crate
+
+- New crate: `crates/clap-tui-derive/`.
+  - `Cargo.toml`: `[lib] proc-macro = true`, deps on `syn = "2"`, `quote = "1"`, `proc-macro2 = "1"`.
+  - `src/lib.rs`: defines `#[proc_macro_derive(Interactive, attributes(interactive))]`. Walks the input `DeriveInput`, finds named fields, parses each field's `#[interactive(...)]` attribute, generates an `interactive_or_parse` impl that:
+    1. Builds a `clap_tui::Config` populated with `per_arg` entries derived from the attributes.
+    2. If `wants_interactive(env::args())`, calls `clap_tui::run_with_retry(Self::command(), config, Self::try_parse_from)`.
+    3. Else calls `Self::parse()`.
+- Re-exported from `clap-tui` behind a `derive` feature so users who don't want the proc-macro overhead don't pay for it.
+
+### Attribute grammar
+
+```text
+#[interactive(walker_root = "PATH")]                   // string literal
+#[interactive(walker_hidden, walker_follow)]           // bool toggles
+#[interactive(value_source = path::to::function)]      // path expr
+#[interactive(skip)]                                    // bool toggle
+```
+
+`value_source = path::to::function` is preferred over `value_source = "name"` (registry lookup): the macro can emit `path::to::function` directly, no runtime registry needed, type-checked by the compiler.
+
+### Files
+
+- New crate: `crates/clap-tui-derive/{Cargo.toml, src/lib.rs}` — ~300 lines (most of it `syn` walking + `quote!` codegen).
+- `crates/clap-tui/Cargo.toml`: add `[features] derive = ["dep:clap-tui-derive"]` and an `[dependencies] clap-tui-derive = { path = "../clap-tui-derive", optional = true }`.
+- `crates/clap-tui/src/lib.rs`: ~100 lines for the `ArgConfig` plumbing and a `pub use clap_tui_derive::Interactive` behind `cfg(feature = "derive")`.
+- `crates/clap-tui/src/main.rs` (demo): one new subcommand showing a `value_source = …` field so the derive path is exercised.
+- Workspace `Cargo.toml`: add the new crate.
+- New trybuild-style smoke tests under `crates/clap-tui-derive/tests/` for the macro expansion (compile-fail tests for malformed attributes, compile-pass tests for the happy path).
+
+### Test plan
+
+- `trybuild` for the macro expansion (compile-pass + compile-fail).
+- Unit tests in `clap-tui` for `ArgConfig` precedence (per-arg overrides global; missing per-arg falls through).
+- Demo CLI used as the integration test surface.
+
+### Risks / open questions
+
+- **Compile-time cost.** Proc-macros add ~3–5s to the consuming crate's clean build. Gating behind a feature is essential.
+- **Maintenance burden.** Tracks `clap_derive`'s evolution loosely (we don't parse clap attributes, only our own). Risk is small as long as we stay attribute-isolated.
+- **`syn::Path` vs `syn::ExprPath`.** For `value_source = path::to::fn`, the parser needs to accept either. Decide before implementation.
+- **Field id ↔ clap arg id matching.** The macro sees the Rust field name; clap uses `Arg::new("name")` (defaults to the field name in `derive(Parser)`). For `#[arg(id = "...")]` overrides, the macro must read clap's own attribute and map accordingly. Adds ~50 lines of attribute walking.
+- **Generic parents.** `Cli<T>` would complicate the macro; restrict to non-generic top-level structs in v1.
+- **Blast radius.** The macro changes touch every consumer who opts into `derive`. Bundle with a major version bump.
+
+### Recommended sequencing
+
+1. Land the `ArgConfig` runtime extension first, with public docs but no derive macro. Verify it works by hand-constructing a `Config` in the demo.
+2. Add the derive crate as a separate commit, gated behind `derive`.
+3. Write trybuild tests covering the attribute grammar.
+4. Document in the demo's README + a top-level `examples/` entry.

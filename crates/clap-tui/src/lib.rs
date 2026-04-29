@@ -208,83 +208,152 @@ pub fn run_with_config(cmd: Command, config: Config) -> Result<Vec<String>, Erro
 }
 
 fn run_inner(cmd: Command) -> Result<Vec<String>, Error> {
-    // `Command::no_binary_name(true)` opts out of the leading program
-    // name in argv (used by libraries that drive clap from already-
-    // tokenised input, e.g. `git aliases`). Respect it so the assembled
-    // argv passes back through `parse_from` cleanly.
-    let mut argv: Vec<String> = if cmd.is_no_binary_name_set() {
-        Vec::new()
-    } else {
-        vec![cmd.get_name().to_string()]
-    };
+    // Path-based traversal: each `Esc` pops one level. `path` mirrors
+    // the user's descent through the subcommand tree; `argv` mirrors
+    // the assembled invocation. Both shrink in lock-step on Pop.
+    //
+    // Cancel-back semantics:
+    //   - Esc in any subcommand picker → pop the last subcommand pick.
+    //   - Esc in the args picker → pop back to the last subcommand picker.
+    //   - Esc in a value prompt → re-show the args picker (handled in `args_loop`).
+    //   - Pop past root → return `Cancelled`.
+    let no_bin = cmd.is_no_binary_name_set();
+    let mut path: Vec<Command> = vec![cmd.clone()];
+    let mut argv: Vec<String> = if no_bin { Vec::new() } else { vec![cmd.get_name().to_string()] };
 
-    // Walk the command tree, picking nested subcommands as we go.
-    // `inherited_globals` collects every ancestor's `is_global_set`
-    // arg so the leaf picker shows them too.
-    let mut inherited_globals: Vec<Arg> = Vec::new();
-    let mut current = cmd;
     loop {
-        for a in current.get_arguments() {
-            if a.is_global_set() && !matches!(a.get_id().as_str(), "help" | "version") {
-                inherited_globals.push(a.clone());
+        let current = path.last().expect("path empty (orchestration bug)").clone();
+        let subs: Vec<&Command> = visible_subcommands(&current);
+
+        if subs.is_empty() {
+            // Leaf — drive the args picker + value prompts. Re-entry
+            // into the picker on a value-prompt cancel happens inside.
+            let globals = collect_globals(&path);
+            match args_loop(&current, &globals) {
+                Ok(rest) => {
+                    argv.extend(rest);
+                    return Ok(argv);
+                }
+                Err(Error::Cancelled) => {
+                    // Pop the leaf and re-show the parent picker.
+                    path.pop();
+                    if !no_bin || path.len() > 0 {
+                        // We didn't push a name for the root, but we
+                        // did for every subsequent level. Pop to match.
+                        if path.len() >= 1 && argv.len() > if no_bin { 0 } else { 1 } {
+                            argv.pop();
+                        }
+                    }
+                    if path.is_empty() {
+                        return Err(Error::Cancelled);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
         }
-        let subs: Vec<&Command> = visible_subcommands(&current);
-        if subs.is_empty() {
-            break;
-        }
-        let picked = pick_subcommand(&current, &subs)?;
-        argv.push(picked.to_string());
-        let next = current
-            .find_subcommand(&picked)
-            .expect("picker only returns names from get_subcommands")
-            .clone();
-        current = next;
-    }
 
-    // Multi-select over the leaf command's own args plus any
-    // globals inherited from ancestors. Globals come last visually
-    // (display_order keeps the leaf's own ordering intact).
-    let mut visible_args = visible_arguments(&current);
+        match pick_subcommand(&current, &subs) {
+            Ok(name) => {
+                let child = current
+                    .find_subcommand(&name)
+                    .expect("picker only returns names from get_subcommands")
+                    .clone();
+                path.push(child);
+                argv.push(name);
+            }
+            Err(Error::Cancelled) => {
+                if path.len() == 1 {
+                    return Err(Error::Cancelled);
+                }
+                path.pop();
+                if argv.len() > if no_bin { 0 } else { 1 } {
+                    argv.pop();
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Args picker + value prompts, with re-entry into the picker if any
+/// value prompt cancels. Returns the argv pieces to append.
+fn args_loop(leaf: &Command, globals: &[Arg]) -> Result<Vec<String>, Error> {
+    loop {
+        let entries = build_entries(leaf, globals);
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chosen = match pick_args(leaf, &entries) {
+            Ok(c) => c,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(e) => return Err(e),
+        };
+        match prompt_all_values(&chosen) {
+            Ok(pieces) => return Ok(pieces),
+            // A cancelled value prompt drops the whole batch and
+            // re-shows the args picker, so the user can re-mark
+            // without having to abort + restart.
+            Err(Error::Cancelled) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Collect every `is_global_set` arg from every ancestor on the
+/// path. Filters out `help` / `version` (those are auto-injected and
+/// not user-actionable in our flow).
+fn collect_globals(path: &[Command]) -> Vec<Arg> {
+    let mut out = Vec::new();
+    for cmd in path {
+        for a in cmd.get_arguments() {
+            if a.is_global_set() && !matches!(a.get_id().as_str(), "help" | "version") {
+                out.push(a.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Build the picker entry list for one leaf command: visible args
+/// plus inherited globals (deduplicated by id; leaf wins) minus
+/// required-single ArgGroup members (those become group rows).
+fn build_entries<'a>(leaf: &'a Command, globals: &'a [Arg]) -> Vec<PickerEntry<'a>> {
+    let mut visible_args = visible_arguments(leaf);
     let leaf_ids: std::collections::HashSet<&str> =
         visible_args.iter().map(|a| a.get_id().as_str()).collect();
-    let global_refs: Vec<&Arg> = inherited_globals
+    let global_refs: Vec<&Arg> = globals
         .iter()
         .filter(|g| !leaf_ids.contains(g.get_id().as_str()))
         .collect();
     visible_args.extend(global_refs);
 
-    // Required-single argument groups (`required(true)` and not
-    // `multiple(true)`) are surfaced as a single picker entry that
-    // drives a single-select scoped to the group's members; their
-    // members are pulled out of the regular multi-select.
-    let groups: Vec<GroupSpec> = single_pick_groups(&current, &visible_args);
+    let groups: Vec<GroupSpec> = single_pick_groups(leaf, &visible_args);
     let group_member_ids: std::collections::HashSet<&str> = groups
         .iter()
         .flat_map(|g| g.members.iter().map(|a| a.get_id().as_str()))
         .collect();
-    let standalone_args: Vec<&Arg> = visible_args
+    let standalone: Vec<&Arg> = visible_args
         .iter()
         .copied()
         .filter(|a| !group_member_ids.contains(a.get_id().as_str()))
         .collect();
-    let entries: Vec<PickerEntry> = standalone_args
+    standalone
+        .into_iter()
+        .map(PickerEntry::Arg)
+        .chain(groups.into_iter().map(PickerEntry::Group))
+        .collect()
+}
+
+/// Run a value prompt for each chosen arg, threading `is_last_set`
+/// args after a literal `--` separator. Cancellations propagate as
+/// `Error::Cancelled` so `args_loop` can re-show the picker.
+fn prompt_all_values(chosen: &[&Arg]) -> Result<Vec<String>, Error> {
+    let mut argv = Vec::new();
+    let (early, last): (Vec<&Arg>, Vec<&Arg>) = chosen
         .iter()
         .copied()
-        .map(PickerEntry::Arg)
-        .chain(groups.iter().map(|g| PickerEntry::Group(g.clone())))
-        .collect();
-    let to_prompt = if entries.is_empty() {
-        Vec::new()
-    } else {
-        pick_args(&current, &entries)?
-    };
-
-    // Emit non-`is_last` args first, then `--`, then `is_last` args.
-    // Clap's `--` placement rule means anything `last(true)` must
-    // appear after a literal `--` separator.
-    let (early, last): (Vec<&Arg>, Vec<&Arg>) =
-        to_prompt.into_iter().partition(|a| !a.is_last_set());
+        .partition(|a| !a.is_last_set());
     for arg in early {
         if let Some(pieces) = prompt_for_arg(arg)? {
             argv.extend(pieces);
@@ -381,7 +450,7 @@ fn pick_subcommand(parent: &Command, subs: &[&Command]) -> Result<String, Error>
         preview_window: with_config(|c| c.preview_window),
         ..picker_opts(
             "subcommand> ",
-            vec!["pick a subcommand (Esc cancels) — preview shows --help".to_string()],
+            vec!["pick a subcommand (Esc goes back; preview shows --help)".to_string()],
         )
     };
     let lines = match tui::run(inputs, opts)? {
@@ -487,7 +556,7 @@ fn pick_args<'a>(
         ..picker_opts(
             "args> ",
             vec![
-                "Tab to mark args you want to provide; Enter to accept.".to_string(),
+                "Tab to mark args; Enter to accept; Esc goes back.".to_string(),
                 "Required args are included even if not marked.".to_string(),
                 format!("Pick `{NO_ARGS_SENTINEL}` to skip all optional args."),
             ],
