@@ -7,14 +7,13 @@
 //!     clap-tui-demo interactive
 //!
 //! The `interactive` subcommand calls `clap_tui::run` on this CLI's
-//! own `Command`, so you get a fuzzy picker for the other subcommands
-//! (`greet`, `add`, `list`) and prompts for their args. When the
-//! picker closes we feed the assembled argv back to `Cli::parse_from`
-//! and dispatch as if it had been typed.
+//! own `Command`, gets back an argv, and dispatches it through
+//! `Cli::parse_from` — same code path as if it had been typed.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
 
 #[derive(Debug, Parser)]
 #[command(name = "clap-tui-demo", version, about)]
@@ -33,17 +32,23 @@ enum Cmd {
         /// Use uppercase + an exclamation mark.
         #[arg(long, action = ArgAction::SetTrue)]
         loud: bool,
+        /// Suffix to append after each greeting; repeat for more.
+        #[arg(long, action = ArgAction::Append)]
+        suffix: Vec<String>,
     },
     /// Add two numbers and print the sum.
-    Add {
-        a: i64,
-        b: i64,
-    },
-    /// Print a list in one of several formats.
+    Add { a: i64, b: i64 },
+    /// Print a list in one of several formats, optionally to a file.
     List {
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Json)]
         format: Format,
+        /// Optional output file. Without it, results go to stdout.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        out: Option<PathBuf>,
+        /// Increase verbosity. -v / -vv / -vvv.
+        #[arg(short, action = ArgAction::Count)]
+        verbose: u8,
     },
     /// Re-launch in interactive mode (drives `clap_tui::run`).
     Interactive,
@@ -57,10 +62,16 @@ enum Format {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    dispatch(Cli::parse())
+}
+
+fn dispatch(cli: Cli) -> ExitCode {
     match cli.cmd {
-        Cmd::Greet { name, loud } => {
-            let msg = format!("Hello, {name}");
+        Cmd::Greet { name, loud, suffix } => {
+            let mut msg = format!("Hello, {name}");
+            for s in &suffix {
+                msg.push_str(s);
+            }
             if loud {
                 println!("{}!", msg.to_uppercase());
             } else {
@@ -72,21 +83,30 @@ fn main() -> ExitCode {
             println!("{}", a + b);
             ExitCode::SUCCESS
         }
-        Cmd::List { format } => {
-            match format {
-                Format::Json => println!("[\"alpha\",\"beta\",\"gamma\"]"),
-                Format::Yaml => println!("- alpha\n- beta\n- gamma"),
-                Format::Toml => println!("items = [\"alpha\", \"beta\", \"gamma\"]"),
+        Cmd::List { format, out, verbose } => {
+            if verbose >= 2 {
+                eprintln!("verbosity={verbose}, format={format:?}, out={out:?}");
+            }
+            let body = match format {
+                Format::Json => "[\"alpha\",\"beta\",\"gamma\"]\n".to_string(),
+                Format::Yaml => "- alpha\n- beta\n- gamma\n".to_string(),
+                Format::Toml => "items = [\"alpha\", \"beta\", \"gamma\"]\n".to_string(),
+            };
+            match out {
+                Some(path) => {
+                    if let Err(e) = std::fs::write(&path, body) {
+                        eprintln!("write {}: {e}", path.display());
+                        return ExitCode::from(1);
+                    }
+                }
+                None => print!("{body}"),
             }
             ExitCode::SUCCESS
         }
         Cmd::Interactive => match clap_tui::run(Cli::command()) {
             Ok(argv) => {
                 eprintln!("clap-tui-demo: replaying as `{}`", argv.join(" "));
-                let cli = Cli::parse_from(argv);
-                // Recurse (without infinite loop — `Interactive` re-enters
-                // the picker, which is fine).
-                dispatch(cli)
+                dispatch(Cli::parse_from(argv))
             }
             Err(clap_tui::Error::Cancelled) => {
                 eprintln!("cancelled");
@@ -97,37 +117,5 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-    }
-}
-
-/// Same as `main`, factored so the interactive path can dispatch
-/// without re-parsing argv twice.
-fn dispatch(cli: Cli) -> ExitCode {
-    match cli.cmd {
-        Cmd::Greet { name, loud } => {
-            let msg = format!("Hello, {name}");
-            if loud {
-                println!("{}!", msg.to_uppercase());
-            } else {
-                println!("{msg}");
-            }
-            ExitCode::SUCCESS
-        }
-        Cmd::Add { a, b } => {
-            println!("{}", a + b);
-            ExitCode::SUCCESS
-        }
-        Cmd::List { format } => {
-            match format {
-                Format::Json => println!("[\"alpha\",\"beta\",\"gamma\"]"),
-                Format::Yaml => println!("- alpha\n- beta\n- gamma"),
-                Format::Toml => println!("items = [\"alpha\", \"beta\", \"gamma\"]"),
-            }
-            ExitCode::SUCCESS
-        }
-        Cmd::Interactive => {
-            eprintln!("already in interactive mode");
-            ExitCode::from(1)
-        }
     }
 }

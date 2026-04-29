@@ -2,9 +2,13 @@
 //!
 //! Pass a [`clap::Command`] to [`run`]; the function walks the
 //! command's introspection API, prompts the user via fuzzy-tui's
-//! picker (for subcommands and `possible_values` arguments) or a
-//! plain crossterm line editor (for free-form values), and returns
-//! the assembled argv ready to feed back to clap:
+//! picker (subcommand selection, multi-select arg activation, value
+//! pickers for enums + file-path hints) and a plain crossterm line
+//! editor for free-form values, then returns the assembled argv
+//! ready to feed back to clap.
+//!
+//! Highlighting on each picker comes for free — fuzzy-tui's TUI
+//! always requests match positions and renders them per-rune.
 //!
 //! ```no_run
 //! use clap::{Parser, Subcommand};
@@ -20,14 +24,24 @@
 //! let matches = <Cli as clap::CommandFactory>::command().get_matches_from(argv);
 //! ```
 //!
-//! v1 covers: subcommand selection (recursive), arguments with
-//! `possible_values` (fuzzy pick), free-form positional + value
-//! arguments (text prompt), and bool flags (yes/no prompt). Anything
-//! else is left unset — clap's normal validation kicks in afterwards.
+//! Coverage:
+//!
+//! - Subcommand selection — recursive, fuzzy single-select.
+//! - Argument activation — fuzzy multi-select. Required args are
+//!   auto-included even if the user didn't mark them.
+//! - Argument values:
+//!   - `ArgAction::SetTrue` / `SetFalse` → just emit the flag.
+//!   - `ArgAction::Count` → prompt for "how many?", emit N copies.
+//!   - `ArgAction::Append` → loop until the user enters a blank line.
+//!   - non-empty `possible_values` → fuzzy single-select.
+//!   - `ValueHint::FilePath/DirPath/AnyPath/ExecutablePath` → file
+//!     walker fuzzy picker rooted at `./`.
+//!   - everything else → minimal crossterm line editor on `/dev/tty`.
 
 use std::io::{self, Write};
+use std::path::Path;
 
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, Command, ValueHint};
 use crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyModifiers},
@@ -35,6 +49,7 @@ use crossterm::{
     terminal,
     QueueableCommand,
 };
+use fuzzy_tui::input::{walk_files, WalkerOpts};
 use fuzzy_tui::tui::{self, InteractiveOptions, Outcome};
 
 /// Errors `run` can produce. Anything we can't handle (TTY missing,
@@ -72,7 +87,6 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
     let mut argv: Vec<String> = vec![program];
 
     // Walk the command tree, picking nested subcommands as we go.
-    // `current` always points to the deepest selected subcommand.
     let mut current = cmd;
     loop {
         let subs: Vec<&Command> = current.get_subcommands().collect();
@@ -81,8 +95,6 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
         }
         let picked = pick_subcommand(&subs)?;
         argv.push(picked.to_string());
-        // Move into the picked subcommand so the next iteration sees
-        // its own sub-subcommands and args.
         let next = current
             .find_subcommand(&picked)
             .expect("picker only returns names from get_subcommands")
@@ -90,17 +102,22 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
         current = next;
     }
 
-    // Now `current` is the leaf command. Prompt for its arguments.
-    for arg in current.get_arguments() {
-        // Skip clap's auto-injected `--help` / `--version`.
-        if matches!(arg.get_id().as_str(), "help" | "version") {
-            continue;
-        }
+    // Multi-select which args to provide; required ones auto-include.
+    let visible_args: Vec<&Arg> = current
+        .get_arguments()
+        .filter(|a| !matches!(a.get_id().as_str(), "help" | "version"))
+        .collect();
+    let to_prompt = if visible_args.is_empty() {
+        Vec::new()
+    } else {
+        pick_args(&visible_args)?
+    };
+
+    for arg in to_prompt {
         if let Some(pieces) = prompt_for_arg(arg)? {
             argv.extend(pieces);
         }
     }
-
     Ok(argv)
 }
 
@@ -109,80 +126,174 @@ fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
     let inputs: Vec<String> = subs
         .iter()
         .map(|sc| {
-            let about = sc
-                .get_about()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            // `\t` separator — `with_nth` is set so display strips
-            // the second column out for matching alignment, and we
-            // recover the name by splitting on TAB.
+            let about = sc.get_about().map(|s| s.to_string()).unwrap_or_default();
             format!("{}\t{}", sc.get_name(), about)
         })
         .collect();
 
     let opts = InteractiveOptions {
         prompt: "subcommand> ".to_string(),
-        header_lines: vec!["pick a subcommand (Esc to cancel)".to_string()],
+        header_lines: vec!["pick a subcommand (Esc cancels)".to_string()],
         ..InteractiveOptions::default()
     };
-    match tui::run(inputs, opts)? {
-        Outcome::Selected { lines, .. } => {
-            let line = lines.into_iter().next().ok_or(Error::Cancelled)?;
-            Ok(line.split('\t').next().unwrap_or(&line).to_string())
-        }
-        Outcome::Cancelled { .. } => Err(Error::Cancelled),
-    }
+    let lines = match tui::run(inputs, opts)? {
+        Outcome::Selected { lines, .. } => lines,
+        Outcome::Cancelled { .. } => return Err(Error::Cancelled),
+    };
+    let line = lines.into_iter().next().ok_or(Error::Cancelled)?;
+    Ok(line.split('\t').next().unwrap_or(&line).to_string())
 }
 
-/// Prompt for one argument. Returns the argv pieces to append (e.g.
-/// `["--profile", "release"]` or `["src/main.rs"]`), or `None` if the
-/// user chose to skip an optional arg.
-fn prompt_for_arg(arg: &Arg) -> Result<Option<Vec<String>>, Error> {
-    let id = arg.get_id().as_str();
-    let required = arg.is_required_set();
-    let label = arg_label(arg);
+/// Multi-select picker over the leaf command's arguments. Required
+/// args are auto-included even if the user didn't toggle them.
+/// Returns the args to prompt, in the order they should be asked.
+fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
+    // `name<TAB>[req]/[opt]<TAB>help` — three-column display so
+    // matching aligns and required args stand out.
+    let inputs: Vec<String> = args
+        .iter()
+        .map(|a| {
+            let tag = if a.is_required_set() { "[req]" } else { "[opt]" };
+            let help = a.get_help().map(|s| s.to_string()).unwrap_or_default();
+            format!("{}\t{}\t{}", arg_label(a), tag, help)
+        })
+        .collect();
 
-    // Boolean flags (--verbose, --no-default, …): yes/no prompt.
-    if matches!(arg.get_action(), ArgAction::SetTrue | ArgAction::SetFalse) {
-        let included = yes_no_prompt(&format!("set {label}?"), false)?;
-        return Ok(if included {
-            Some(vec![format!("--{id}")])
-        } else {
-            None
-        });
-    }
+    let opts = InteractiveOptions {
+        prompt: "args> ".to_string(),
+        header_lines: vec![
+            "Tab to mark args you want to provide; Enter to accept.".to_string(),
+            "Required args are included even if not marked.".to_string(),
+        ],
+        multi: true,
+        ..InteractiveOptions::default()
+    };
+    let lines = match tui::run(inputs, opts)? {
+        Outcome::Selected { lines, .. } => lines,
+        Outcome::Cancelled { .. } => return Err(Error::Cancelled),
+    };
 
-    // Arguments with a fixed set of possible values: fuzzy-pick.
-    if let Some(values) = arg.get_possible_values().into_iter().next().map(|_| {
-        arg.get_possible_values()
-            .iter()
-            .map(|pv| pv.get_name().to_string())
-            .collect::<Vec<_>>()
-    }) {
-        if !values.is_empty() {
-            let opts = InteractiveOptions {
-                prompt: format!("{label}> "),
-                header_lines: vec![format!("pick a value for {label}")],
-                ..InteractiveOptions::default()
-            };
-            return match tui::run(values, opts)? {
-                Outcome::Selected { lines, .. } => {
-                    let v = lines.into_iter().next().ok_or(Error::Cancelled)?;
-                    Ok(Some(arg_with_value(arg, v)))
-                }
-                Outcome::Cancelled { .. } if !required => Ok(None),
-                Outcome::Cancelled { .. } => Err(Error::Cancelled),
-            };
+    // Extract the arg names from the marked lines. Required args that
+    // the user didn't mark get appended to the end so they're prompted
+    // last (after explicitly-chosen args).
+    let mut marked_labels: Vec<String> = lines
+        .into_iter()
+        .map(|l| l.split('\t').next().unwrap_or(&l).to_string())
+        .collect();
+    for a in args {
+        let label = arg_label(a);
+        if a.is_required_set() && !marked_labels.contains(&label) {
+            marked_labels.push(label);
         }
     }
 
-    // Free-form value: simple line editor on the controlling tty.
-    let suffix = if required { "" } else { " (optional, Enter to skip)" };
-    let typed = read_line(&format!("{label}{suffix}: "))?;
-    if typed.is_empty() && !required {
+    // Map labels back to &Arg references, preserving the user's order.
+    let mut out = Vec::with_capacity(marked_labels.len());
+    for label in &marked_labels {
+        if let Some(a) = args.iter().find(|a| arg_label(a) == *label) {
+            out.push(*a);
+        }
+    }
+    Ok(out)
+}
+
+/// Prompt for one argument's value, returning the argv pieces to
+/// append. `None` means "user opted to skip this optional arg".
+fn prompt_for_arg(arg: &Arg) -> Result<Option<Vec<String>>, Error> {
+    let id = arg.get_id().as_str();
+    let label = arg_label(arg);
+
+    match arg.get_action() {
+        ArgAction::SetTrue | ArgAction::SetFalse => {
+            // Boolean flag — the user already opted in by marking it.
+            return Ok(Some(vec![format!("--{id}")]));
+        }
+        ArgAction::Count => {
+            let n = read_count(&format!("how many --{id}? (e.g. 3 for -vvv)"))?;
+            return Ok(Some(std::iter::repeat(format!("--{id}")).take(n).collect()));
+        }
+        ArgAction::Append => {
+            let mut out = Vec::new();
+            loop {
+                let v = read_line(&format!(
+                    "{label} (Enter on empty line to stop): "
+                ))?;
+                if v.is_empty() {
+                    break;
+                }
+                out.extend(arg_with_value(arg, v));
+            }
+            return Ok(if out.is_empty() { None } else { Some(out) });
+        }
+        _ => {}
+    }
+
+    // Fixed value set: fuzzy-pick.
+    let pvs: Vec<String> = arg
+        .get_possible_values()
+        .iter()
+        .map(|pv| pv.get_name().to_string())
+        .collect();
+    if !pvs.is_empty() {
+        return pick_value(arg, pvs).map(Some);
+    }
+
+    // File-path hint: pop the walker rooted at `./`.
+    if let Some(values) = walker_for_hint(arg.get_value_hint())? {
+        return pick_value(arg, values).map(Some);
+    }
+
+    // Free-form value via the line editor.
+    let typed = read_line(&format!("{label}: "))?;
+    if typed.is_empty() && !arg.is_required_set() {
         return Ok(None);
     }
     Ok(Some(arg_with_value(arg, typed)))
+}
+
+/// Return a list of paths to fuzzy-pick from for known path hints,
+/// or `None` for hints that don't map to a walker (e.g. `Url`).
+fn walker_for_hint(hint: ValueHint) -> Result<Option<Vec<String>>, Error> {
+    let opts = match hint {
+        ValueHint::FilePath | ValueHint::ExecutablePath => WalkerOpts {
+            file: true,
+            dir: false,
+            hidden: false,
+            follow: false,
+        },
+        ValueHint::DirPath => WalkerOpts {
+            file: false,
+            dir: true,
+            hidden: false,
+            follow: false,
+        },
+        ValueHint::AnyPath => WalkerOpts {
+            file: true,
+            dir: true,
+            hidden: false,
+            follow: false,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(walk_files(Path::new("."), &opts)?))
+}
+
+/// Show a single-select fuzzy picker over `values` and emit the
+/// `--name VALUE` (or `VALUE` for positional) argv slice.
+fn pick_value(arg: &Arg, values: Vec<String>) -> Result<Vec<String>, Error> {
+    let label = arg_label(arg);
+    let opts = InteractiveOptions {
+        prompt: format!("{label}> "),
+        header_lines: vec![format!("pick a value for {label}")],
+        ..InteractiveOptions::default()
+    };
+    let lines = match tui::run(values, opts)? {
+        Outcome::Selected { lines, .. } => lines,
+        Outcome::Cancelled { .. } if !arg.is_required_set() => return Ok(Vec::new()),
+        Outcome::Cancelled { .. } => return Err(Error::Cancelled),
+    };
+    let v = lines.into_iter().next().ok_or(Error::Cancelled)?;
+    Ok(arg_with_value(arg, v))
 }
 
 /// Build the `["--name", "VALUE"]` (or `["VALUE"]` for positional)
@@ -211,7 +322,6 @@ fn read_line(prompt: &str) -> Result<String, Error> {
         .read(true)
         .open("/dev/tty")?;
     terminal::enable_raw_mode()?;
-    // Print the prompt, leave the cursor right after it.
     tty.queue(SetForegroundColor(crossterm::style::Color::Blue))?;
     tty.queue(Print(prompt))?;
     tty.queue(ResetColor)?;
@@ -228,7 +338,6 @@ fn read_line(prompt: &str) -> Result<String, Error> {
                 }
                 (KeyCode::Backspace, _) => {
                     if buf.pop().is_some() {
-                        // Erase one cell visually.
                         tty.queue(cursor::MoveLeft(1))?;
                         tty.queue(Print(' '))?;
                         tty.queue(cursor::MoveLeft(1))?;
@@ -249,16 +358,20 @@ fn read_line(prompt: &str) -> Result<String, Error> {
     result
 }
 
-/// Yes/no prompt (default Y when `default_yes`, default N otherwise).
-fn yes_no_prompt(question: &str, default_yes: bool) -> Result<bool, Error> {
-    let suffix = if default_yes { " [Y/n] " } else { " [y/N] " };
-    let answer = read_line(&format!("{question}{suffix}"))?;
-    let trimmed = answer.trim().to_ascii_lowercase();
-    Ok(match trimmed.as_str() {
-        "" => default_yes,
-        "y" | "yes" => true,
-        _ => false,
-    })
+/// Read a non-negative count from the user. Empty input → 1.
+/// Anything that doesn't parse → reprompt.
+fn read_count(prompt: &str) -> Result<usize, Error> {
+    loop {
+        let s = read_line(&format!("{prompt}: "))?;
+        if s.is_empty() {
+            return Ok(1);
+        }
+        if let Ok(n) = s.parse::<usize>() {
+            return Ok(n);
+        }
+        // Note via stderr so it's visible during raw-mode flows.
+        let _ = writeln!(io::stderr(), "  not a number, try again");
+    }
 }
 
 #[cfg(test)]
@@ -282,5 +395,16 @@ mod tests {
             arg_with_value(&named, "release".into()),
             vec!["--profile".to_string(), "release".to_string()]
         );
+    }
+
+    #[test]
+    fn walker_for_hint_maps_path_hints() {
+        // Smoke test — verifies the mapping table compiles and the
+        // walker actually runs against `.` for known hints.
+        let opts = walker_for_hint(ValueHint::FilePath).unwrap().unwrap();
+        // The current dir (the workspace root or a subcrate) always
+        // contains at least one file.
+        assert!(!opts.is_empty());
+        assert!(walker_for_hint(ValueHint::Url).unwrap().is_none());
     }
 }
