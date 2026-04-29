@@ -154,6 +154,42 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
     run_with_config(cmd, Config::default())
 }
 
+/// Run the picker repeatedly until `parser` accepts the assembled
+/// argv. Useful when clap rejects a pick (missing required arg,
+/// invalid value, conflicting group, …) — instead of bailing, we
+/// surface the error and re-enter the picker so the user can fix it
+/// without restarting the program.
+///
+/// Aborts (returns `Error::Cancelled`) if the user hits Esc inside
+/// the picker.
+///
+/// ```no_run
+/// use clap::{CommandFactory, Parser};
+/// # #[derive(Parser)] struct Cli {}
+/// let cli = clap_tui::run_with_retry(
+///     Cli::command(),
+///     clap_tui::Config::default(),
+///     Cli::try_parse_from,
+/// ).unwrap();
+/// ```
+pub fn run_with_retry<F, T, E>(cmd: Command, config: Config, parser: F) -> Result<T, Error>
+where
+    F: Fn(Vec<String>) -> Result<T, E>,
+    E: std::fmt::Display,
+{
+    loop {
+        let argv = run_with_config(cmd.clone(), config.clone())?;
+        match parser(argv.clone()) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "clap-tui: parse rejected the picks: {e}");
+                let _ = writeln!(io::stderr(), "  argv was: {}", argv.join(" "));
+                let _ = writeln!(io::stderr(), "  re-entering picker; Esc to abort.");
+            }
+        }
+    }
+}
+
 /// Same as `run`, but lets you override the file-walker root, walker
 /// flags, and visual theme. Other knobs (animation, mouse, etc.)
 /// inherit from fuzzy-tui's `InteractiveOptions::default`.
@@ -167,8 +203,15 @@ pub fn run_with_config(cmd: Command, config: Config) -> Result<Vec<String>, Erro
 }
 
 fn run_inner(cmd: Command) -> Result<Vec<String>, Error> {
-    let program = cmd.get_name().to_string();
-    let mut argv: Vec<String> = vec![program];
+    // `Command::no_binary_name(true)` opts out of the leading program
+    // name in argv (used by libraries that drive clap from already-
+    // tokenised input, e.g. `git aliases`). Respect it so the assembled
+    // argv passes back through `parse_from` cleanly.
+    let mut argv: Vec<String> = if cmd.is_no_binary_name_set() {
+        Vec::new()
+    } else {
+        vec![cmd.get_name().to_string()]
+    };
 
     // Walk the command tree, picking nested subcommands as we go.
     // `inherited_globals` collects every ancestor's `is_global_set`
@@ -537,8 +580,9 @@ fn single_pick_groups<'a>(cmd: &Command, visible: &[&'a Arg]) -> Vec<GroupSpec<'
 }
 
 /// Print a stderr warning when the user marked a pair of conflicting
-/// args. Doesn't block the flow — clap will still reject at parse
-/// time, but surfacing it here helps the user notice early.
+/// args, or marked an `is_exclusive_set` arg alongside any other.
+/// Doesn't block the flow — clap will still reject at parse time,
+/// but surfacing it here helps the user notice early.
 fn warn_about_conflicts(cmd: &Command, marked: &[&Arg]) {
     use std::collections::HashSet;
     let marked_ids: HashSet<&str> = marked.iter().map(|a| a.get_id().as_str()).collect();
@@ -558,6 +602,26 @@ fn warn_about_conflicts(cmd: &Command, marked: &[&Arg]) {
                     arg_label(c),
                 );
             }
+        }
+    }
+    // Exclusive args reject the presence of *any* other arg, so flag
+    // them on their own.
+    for a in marked {
+        if !a.is_exclusive_set() {
+            continue;
+        }
+        let others: Vec<String> = marked
+            .iter()
+            .filter(|o| o.get_id() != a.get_id())
+            .map(|o| arg_label(o))
+            .collect();
+        if !others.is_empty() {
+            let _ = writeln!(
+                io::stderr(),
+                "clap-tui: warning — `{}` is exclusive but you also marked: {}",
+                arg_label(a),
+                others.join(", "),
+            );
         }
     }
 }
