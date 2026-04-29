@@ -67,8 +67,42 @@ fn parse_algo(s: &str) -> PyResult<fm::FuzzyAlgo> {
     })
 }
 
+fn parse_tiebreak(s: &str) -> PyResult<fm::Tiebreak> {
+    Ok(match s.to_ascii_lowercase().as_str() {
+        "chunk" => fm::Tiebreak::Chunk,
+        "length" => fm::Tiebreak::Length,
+        "pathname" => fm::Tiebreak::Pathname,
+        "begin" => fm::Tiebreak::Begin,
+        "end" => fm::Tiebreak::End,
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown tiebreak {other:?}; expected chunk|length|pathname|begin|end"
+            )));
+        }
+    })
+}
+
+fn build_pattern_opts(
+    algo: &str,
+    case: &str,
+    normalize: bool,
+    extended: bool,
+    with_pos: bool,
+) -> PyResult<fm::PatternOptions> {
+    Ok(fm::PatternOptions {
+        fuzzy: true,
+        fuzzy_algo: parse_algo(algo)?,
+        extended,
+        case_mode: parse_case(case)?,
+        normalize,
+        forward: true,
+        with_pos,
+    })
+}
+
 /// A single match result.
 #[pyclass]
+#[derive(Clone)]
 struct Match {
     #[pyo3(get)]
     score: i32,
@@ -87,6 +121,15 @@ impl Match {
             "Match(score={}, start={}, end={}, positions={:?})",
             self.score, self.start, self.end, self.positions
         )
+    }
+}
+
+fn pattern_match_to_match(m: fm::PatternMatch) -> Match {
+    Match {
+        score: m.score,
+        start: m.offsets.first().map_or(-1, |o| o.0),
+        end: m.offsets.first().map_or(-1, |o| o.1),
+        positions: m.positions,
     }
 }
 
@@ -129,16 +172,9 @@ impl Matcher {
         with_pos: bool,
     ) -> PyResult<Self> {
         let opts = fm::MatcherOptions {
-            pattern: fm::PatternOptions {
-                fuzzy: true,
-                fuzzy_algo: parse_algo(algo)?,
-                extended,
-                case_mode: parse_case(case)?,
-                normalize,
-                forward: true,
-                with_pos,
-            },
+            pattern: build_pattern_opts(algo, case, normalize, extended, with_pos)?,
             scheme: parse_scheme(scheme)?,
+            ..fm::MatcherOptions::default()
         };
         Ok(Self {
             inner: fm::Matcher::new(query, opts),
@@ -166,12 +202,7 @@ impl Matcher {
         let hits = self.inner.scan_par(&inputs);
         let result = PyList::empty_bound(py);
         for (idx, m) in hits {
-            let m = Match {
-                score: m.score,
-                start: m.offsets.first().map_or(-1, |o| o.0),
-                end: m.offsets.first().map_or(-1, |o| o.1),
-                positions: m.positions,
-            };
+            let m = pattern_match_to_match(m);
             let tuple = PyTuple::new_bound(py, &[idx.into_py(py), Py::new(py, m).unwrap().into_py(py)]);
             result.append(tuple).unwrap();
         }
@@ -179,9 +210,116 @@ impl Matcher {
     }
 }
 
+/// Lower-level wrapper around the parsed pattern + scoring tables.
+///
+/// Use this when you want to drive matching yourself instead of going
+/// through `Matcher.scan` (e.g. building a custom sort, reusing a
+/// `Pattern` across many small batches, or pairing it with the sort_key
+/// helper to compute custom orderings).
+#[pyclass]
+struct Pattern {
+    pattern: fm::Pattern,
+    scoring: fm::Scoring,
+    slab: fm::Slab,
+}
+
+#[pymethods]
+impl Pattern {
+    /// Parse a query into a reusable pattern. Same options as Matcher.
+    #[new]
+    #[pyo3(signature = (
+        query,
+        algo = "v2",
+        case = "smart",
+        scheme = "default",
+        normalize = false,
+        extended = true,
+        with_pos = false,
+    ))]
+    fn new(
+        query: &str,
+        algo: &str,
+        case: &str,
+        scheme: &str,
+        normalize: bool,
+        extended: bool,
+        with_pos: bool,
+    ) -> PyResult<Self> {
+        let opts = build_pattern_opts(algo, case, normalize, extended, with_pos)?;
+        Ok(Self {
+            pattern: fm::Pattern::parse(query, opts),
+            scoring: fm::Scoring::init(parse_scheme(scheme)?),
+            slab: fm::Slab::default(),
+        })
+    }
+
+    /// Match against one line. Returns `None` for no match.
+    fn match_against(&mut self, input: &str) -> Option<Match> {
+        let chars = fm::Chars::from_str(input);
+        self.pattern
+            .match_against(&self.scoring, &chars, Some(&mut self.slab))
+            .map(pattern_match_to_match)
+    }
+}
+
+/// Compose a sort key for a match under a tiebreak chain. Smaller is
+/// better at every slot, so `sorted(matches, key=lambda m: sort_key(...))`
+/// gives the right order.
+///
+/// Args:
+///   match: a Match returned by Pattern or Matcher.
+///   line: the input line that produced the match.
+///   tiebreaks: list of tiebreak names (chunk|length|pathname|begin|end).
+#[pyfunction]
+#[pyo3(signature = (m, line, tiebreaks))]
+fn sort_key(m: &Match, line: &str, tiebreaks: Vec<String>) -> PyResult<Vec<u16>> {
+    let tbs: Vec<fm::Tiebreak> = tiebreaks
+        .iter()
+        .map(|s| parse_tiebreak(s))
+        .collect::<PyResult<Vec<_>>>()?;
+    // Reconstruct a PatternMatch enough for sort_key — only score and
+    // offsets are read.
+    let pm = fm::PatternMatch {
+        score: m.score,
+        offsets: if m.start >= 0 && m.end >= 0 {
+            vec![(m.start, m.end)]
+        } else {
+            Vec::new()
+        },
+        positions: m.positions.clone(),
+    };
+    Ok(fm::sort_key(m.score, &pm, line, &tbs))
+}
+
+/// Default tiebreak chain for a scoring scheme — mirrors the Rust
+/// `default_tiebreaks_for_scheme`.
+#[pyfunction]
+#[pyo3(signature = (scheme))]
+fn default_tiebreaks(scheme: &str) -> PyResult<Vec<String>> {
+    let tbs = fm::default_tiebreaks_for_scheme(parse_scheme(scheme)?);
+    Ok(tbs
+        .into_iter()
+        .map(|t| match t {
+            fm::Tiebreak::Chunk => "chunk",
+            fm::Tiebreak::Length => "length",
+            fm::Tiebreak::Pathname => "pathname",
+            fm::Tiebreak::Begin => "begin",
+            fm::Tiebreak::End => "end",
+        })
+        .map(String::from)
+        .collect())
+}
+
 #[pymodule]
 fn fuzzy_matcher_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Matcher>()?;
+    m.add_class::<Pattern>()?;
     m.add_class::<Match>()?;
+    m.add_function(wrap_pyfunction!(sort_key, m)?)?;
+    m.add_function(wrap_pyfunction!(default_tiebreaks, m)?)?;
+    // Scheme + Tiebreak are exposed as string enums — see
+    // parse_scheme / parse_tiebreak. We deliberately don't expose
+    // ChunkCache: it's an internal cache for `Matcher.scan` and the
+    // bitmap API is too low-level to be useful from Python.
     Ok(())
 }
