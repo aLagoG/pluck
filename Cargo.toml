@@ -12,6 +12,10 @@ default-members = [
     "crates/fuzzy-matcher",
     "crates/fuzzy-tui",
 ]
+# `fuzz/` lives outside the workspace because `libfuzzer-sys` requires
+# the nightly toolchain. Run via `cargo +nightly fuzz run <target>`
+# from inside that directory.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

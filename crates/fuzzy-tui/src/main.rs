@@ -4,13 +4,6 @@
 //! read lines from stdin, run them through the [`Matcher`] façade,
 //! print the matches. The interactive TUI is a follow-up.
 
-mod ansi;
-mod input;
-mod keymap;
-mod shell_scripts;
-mod tmux;
-mod tui;
-
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
@@ -20,6 +13,7 @@ use fuzzy_matcher::{
     default_tiebreaks_for_scheme, parse_ranges, sort_key, CaseMode, Delimiter, FuzzyAlgo, Matcher,
     MatcherOptions, PatternOptions, Range, Scheme, Tiebreak,
 };
+use fuzzy_tui::{input, keymap, shell_scripts, tmux, tui};
 
 /// fzf-compatible fuzzy finder.
 #[derive(Debug, Parser)]

@@ -1,0 +1,49 @@
+[package]
+name = "fuzzy-tui-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+fuzzy-matcher = { path = "../crates/fuzzy-matcher" }
+fuzzy-tui = { path = "../crates/fuzzy-tui" }
+
+[[bin]]
+name = "pattern_parser"
+path = "fuzz_targets/pattern_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokenizer"
+path = "fuzz_targets/tokenizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ansi_decoder"
+path = "fuzz_targets/ansi_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keymap_parser"
+path = "fuzz_targets/keymap_parser.rs"
+test = false
+doc = false
+bench = false
+
+# Excluded from the workspace's default `cargo build` because
+# `libfuzzer-sys` requires the nightly toolchain. Run via:
+#
+#   cargo +nightly fuzz run pattern_parser
+#   cargo +nightly fuzz run tokenizer
+#   cargo +nightly fuzz run ansi_decoder
+#   cargo +nightly fuzz run keymap_parser

@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "fuzzy_tui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "fuzzy-tui"
 path = "src/main.rs"
@@ -20,7 +24,9 @@ memchr = { workspace = true }
 unicode-width = { workspace = true }
 
 [dev-dependencies]
+assert_cmd = "2"
 criterion = { workspace = true }
+predicates = "3"
 regex = { workspace = true }
 
 [[bench]]
