@@ -243,6 +243,54 @@ mod tests {
     }
 
     #[test]
+    fn ascii_to_string_roundtrips() {
+        let c = Chars::from_str("hello");
+        assert_eq!(c.to_string(), "hello");
+        let c = Chars::from_str("");
+        assert_eq!(c.to_string(), "");
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn unicode_to_string_roundtrips() {
+        let c = Chars::from_str("Café");
+        assert!(!c.is_bytes());
+        assert_eq!(c.to_string(), "Café");
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.get(3), 'é');
+    }
+
+    #[test]
+    fn ascii_prefix_with_unicode_suffix_indexes_correctly() {
+        // Boundary at byte 5 ("hello") then "ó" (2 bytes UTF-8).
+        let c = Chars::from_str("helloó");
+        assert!(!c.is_bytes());
+        assert_eq!(c.len(), 6);
+        for (i, expected) in [(0, 'h'), (1, 'e'), (4, 'o'), (5, 'ó')].iter() {
+            assert_eq!(c.get(*i), *expected, "index {i}");
+        }
+    }
+
+    #[test]
+    fn copy_runes_into_dest_for_both_storages() {
+        let c = Chars::from_str("abcdef");
+        let mut buf = ['_'; 4];
+        c.copy_runes(&mut buf, 2);
+        assert_eq!(buf, ['c', 'd', 'e', 'f']);
+
+        let c = Chars::from_str("aébcd");
+        let mut buf = ['_'; 3];
+        c.copy_runes(&mut buf, 1);
+        assert_eq!(buf, ['é', 'b', 'c']);
+    }
+
+    #[test]
+    fn to_runes_for_both_storages() {
+        assert_eq!(Chars::from_str("abc").to_runes(), vec!['a', 'b', 'c']);
+        assert_eq!(Chars::from_str("aé").to_runes(), vec!['a', 'é']);
+    }
+
+    #[test]
     fn whitespace_helpers() {
         let mut c = Chars::from_str("  hello  ");
         assert_eq!(c.leading_whitespaces(), 2);

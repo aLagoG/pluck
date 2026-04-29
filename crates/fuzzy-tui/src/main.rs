@@ -1271,6 +1271,42 @@ mod cli_tests {
     }
 
     #[test]
+    fn history_appends_dedupes_and_trims() {
+        // Use a unique tempfile per run to keep tests independent.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "fuzzy-tui-history-test-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let p = path.to_string_lossy().into_owned();
+
+        super::append_history(&p, "alpha", 100).unwrap();
+        super::append_history(&p, "beta", 100).unwrap();
+        super::append_history(&p, "gamma", 100).unwrap();
+
+        let body = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(body, "alpha\nbeta\ngamma\n");
+
+        // Dedupe against the last entry.
+        super::append_history(&p, "gamma", 100).unwrap();
+        let body = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(body, "alpha\nbeta\ngamma\n", "duplicate ignored");
+
+        // Trim to size.
+        super::append_history(&p, "delta", 100).unwrap();
+        super::append_history(&p, "epsilon", 3).unwrap(); // cap to 3
+        let body = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(body, "gamma\ndelta\nepsilon\n", "trimmed to last 3");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn parse_walker_flags_basic() {
         let o = super::parse_walker_flags("file,hidden,follow").unwrap();
         assert!(o.file && o.hidden && o.follow);
@@ -1289,6 +1325,65 @@ mod cli_tests {
         };
         let v = super::walk_files(std::path::Path::new("."), &opts).unwrap();
         assert!(v.iter().any(|p| p.ends_with("Cargo.toml")), "got {v:?}");
+    }
+
+    /// Build a temp scratch dir with a known shape so we can pin
+    /// hidden / dir / file behavior precisely.
+    fn build_walker_fixture() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "fuzzy-tui-walker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+        std::fs::write(root.join("a.txt"), b"").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"").unwrap();
+        std::fs::write(root.join(".hidden_file"), b"").unwrap();
+        root
+    }
+
+    #[test]
+    fn walker_default_skips_hidden() {
+        let root = build_walker_fixture();
+        let opts = super::WalkerOpts { file: true, dir: false, hidden: false, follow: false };
+        let v = super::walk_files(&root, &opts).unwrap();
+        assert!(v.iter().any(|p| p.ends_with("a.txt")));
+        assert!(v.iter().any(|p| p.ends_with("b.txt")));
+        assert!(!v.iter().any(|p| p.contains(".hidden")), "got {v:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walker_hidden_includes_dotfiles() {
+        let root = build_walker_fixture();
+        let opts = super::WalkerOpts { file: true, dir: false, hidden: true, follow: false };
+        let v = super::walk_files(&root, &opts).unwrap();
+        assert!(v.iter().any(|p| p.ends_with(".hidden_file")), "got {v:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walker_dir_only_emits_directories() {
+        let root = build_walker_fixture();
+        let opts = super::WalkerOpts { file: false, dir: true, hidden: false, follow: false };
+        let v = super::walk_files(&root, &opts).unwrap();
+        assert!(v.iter().any(|p| p.ends_with("/sub")), "got {v:?}");
+        // No regular files emitted.
+        assert!(!v.iter().any(|p| p.ends_with("a.txt")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walker_file_and_dir_combined() {
+        let root = build_walker_fixture();
+        let opts = super::WalkerOpts { file: true, dir: true, hidden: false, follow: false };
+        let v = super::walk_files(&root, &opts).unwrap();
+        assert!(v.iter().any(|p| p.ends_with("/sub")));
+        assert!(v.iter().any(|p| p.ends_with("a.txt")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

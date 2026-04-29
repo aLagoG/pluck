@@ -1047,6 +1047,30 @@ pub fn equal_match(
 mod tests {
     use super::*;
 
+    #[test]
+    fn index_byte_two_correctness() {
+        assert_eq!(index_byte_two(b"", b'a', b'b'), None);
+        assert_eq!(index_byte_two(b"a", b'a', b'b'), Some(0));
+        assert_eq!(index_byte_two(b"b", b'a', b'b'), Some(0));
+        assert_eq!(index_byte_two(b"xyz", b'a', b'b'), None);
+        // First-of-either wins: `a` at 1 beats `b` at 3.
+        assert_eq!(index_byte_two(b"xayzb", b'a', b'b'), Some(1));
+        // Same byte twice — find first.
+        assert_eq!(index_byte_two(b"xxax", b'a', b'a'), Some(2));
+        // At boundaries.
+        assert_eq!(index_byte_two(b"a___", b'a', b'b'), Some(0));
+        assert_eq!(index_byte_two(b"___a", b'a', b'b'), Some(3));
+    }
+
+    #[test]
+    fn last_index_byte_two_correctness() {
+        assert_eq!(last_index_byte_two(b"", b'a', b'b'), None);
+        assert_eq!(last_index_byte_two(b"axbxc", b'a', b'b'), Some(2));
+        assert_eq!(last_index_byte_two(b"a___", b'a', b'b'), Some(0));
+        assert_eq!(last_index_byte_two(b"___a", b'a', b'b'), Some(3));
+        assert_eq!(last_index_byte_two(b"xyz", b'a', b'b'), None);
+    }
+
     /// Confirm `index_byte_two` runs at SIMD speeds on this host.
     /// Floor is intentionally generous (0.3 GB/s) so the test passes
     /// on debug builds and slow CI runners; release builds typically

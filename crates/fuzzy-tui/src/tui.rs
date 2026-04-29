@@ -346,6 +346,23 @@ mod tests {
     }
 
     #[test]
+    fn truncation_drops_positions_in_dropped_suffix() {
+        // 16-rune line, truncated to width 8 with `..` ellipsis →
+        // 6 original runes survive ("012345"), positions 10 and 15
+        // would land on the ellipsis if not dropped.
+        let line = "0123456789ABCDEF";
+        let (out, kept) = truncate_to_width(line, 8, "..");
+        assert_eq!(out, "012345..");
+        assert_eq!(kept, 6);
+        let positions = vec![0_usize, 5, 10, 15];
+        let filtered: Vec<usize> = positions
+            .into_iter()
+            .filter(|i| *i < kept)
+            .collect();
+        assert_eq!(filtered, vec![0, 5]);
+    }
+
+    #[test]
     fn expand_tabs_pads_to_next_stop() {
         assert_eq!(expand_tabs("a\tb", 8, 0), "a       b");
         assert_eq!(expand_tabs("ab\tcd", 4, 0), "ab  cd");

@@ -370,6 +370,39 @@ mod tests {
     }
 
     #[test]
+    fn phony_returns_score_zero_for_everything() {
+        let mut opts = MatcherOptions::default();
+        opts.phony = true;
+        let mut m = Matcher::new("nonexistent_query", opts);
+        // Items that wouldn't normally match the query still match in phony mode.
+        let hit = m.match_str("apple").unwrap();
+        assert_eq!(hit.score, 0);
+        assert!(hit.offsets.is_empty());
+        assert!(hit.positions.is_none());
+        assert!(m.match_str("banana").is_some());
+    }
+
+    #[test]
+    fn set_query_swaps_pattern() {
+        let mut m = Matcher::new("foo", MatcherOptions::default());
+        assert!(m.match_str("foobar").is_some());
+        m.set_query("baz");
+        assert!(m.match_str("foobar").is_none());
+        assert!(m.match_str("bazquux").is_some());
+    }
+
+    #[test]
+    fn match_chars_agrees_with_match_str() {
+        let mut m = Matcher::new("foo", MatcherOptions::default());
+        let s = "foobar";
+        let via_str = m.match_str(s).unwrap();
+        let chars = crate::Chars::from_str(s);
+        let via_chars = m.match_chars(&chars).unwrap();
+        assert_eq!(via_str.score, via_chars.score);
+        assert_eq!(via_str.offsets, via_chars.offsets);
+    }
+
+    #[test]
     fn empty_pattern_matches_everything() {
         let mut m = Matcher::new("", MatcherOptions::default());
         let lines = vec!["foo", "bar", "baz"];

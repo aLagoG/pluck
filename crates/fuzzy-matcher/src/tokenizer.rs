@@ -371,6 +371,46 @@ mod tests {
     }
 
     #[test]
+    fn select_fields_out_of_bounds_returns_empty() {
+        let toks = awk_tokenize("a b c"); // 3 tokens
+        // Out-of-range positive index → empty.
+        assert!(select_fields(&toks, &[Range::new(99, 99)]).is_empty());
+        // Out-of-range negative index → empty.
+        assert!(select_fields(&toks, &[Range::new(-99, -99)]).is_empty());
+        // Mixed: in-range + out-of-range → only in-range emitted.
+        let sel = select_fields(&toks, &[Range::new(2, 2), Range::new(99, 99)]);
+        assert_eq!(sel.len(), 1);
+        assert_eq!(sel[0].text, "b ");
+    }
+
+    #[test]
+    fn select_fields_empty_input_yields_empty() {
+        assert!(select_fields(&[], &[Range::new(1, 1)]).is_empty());
+    }
+
+    #[test]
+    fn regex_tokenize_splits_on_pattern() {
+        let re = regex::Regex::new(r"\s+").unwrap();
+        let toks = regex_tokenize("foo   bar  baz", &re);
+        // Each token includes the trailing whitespace match (matches awk-style).
+        assert_eq!(toks.len(), 3);
+        assert_eq!(toks[0].text, "foo   ");
+        assert_eq!(toks[1].text, "bar  ");
+        assert_eq!(toks[2].text, "baz");
+        // Prefix lengths should be cumulative.
+        assert_eq!(toks[0].prefix_length, 0);
+        assert_eq!(toks[1].prefix_length, 6);
+        assert_eq!(toks[2].prefix_length, 11);
+    }
+
+    #[test]
+    fn parse_ranges_rejects_malformed_components() {
+        assert!(parse_ranges("1,bogus,3").is_err());
+        assert!(parse_ranges("0").is_err()); // 0 isn't a valid 1-based index
+        assert!(parse_ranges("3..0").is_err()); // 0 invalid here too
+    }
+
+    #[test]
     fn delimiter_from_user_picks_string_or_regex() {
         let d = Delimiter::from_user(",").unwrap();
         assert!(matches!(d, Delimiter::Str(_)));

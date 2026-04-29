@@ -636,6 +636,62 @@ mod tests {
     }
 
     #[test]
+    fn cache_key_for_basic_mode_is_text() {
+        let p = Pattern::parse(
+            "FooBar",
+            PatternOptions { extended: false, ..Default::default() },
+        );
+        // Smart-case: capitals → case-sensitive → text stored as-is.
+        assert_eq!(p.cache_key().as_deref(), Some("FooBar"));
+        let p2 = Pattern::parse(
+            "",
+            PatternOptions { extended: false, ..Default::default() },
+        );
+        // Empty pattern → not cacheable.
+        assert!(p2.cache_key().is_none());
+    }
+
+    #[test]
+    fn cache_key_for_extended_joins_terms_with_tab() {
+        let p = Pattern::parse("foo bar baz", PatternOptions::default());
+        assert_eq!(p.cache_key().as_deref(), Some("foo\tbar\tbaz"));
+    }
+
+    #[test]
+    fn cache_key_uncacheable_with_inversion() {
+        let p = Pattern::parse("foo !bar", PatternOptions::default());
+        // Negated term breaks the refinement invariant.
+        assert!(p.cache_key().is_none());
+    }
+
+    #[test]
+    fn cache_key_uncacheable_with_or() {
+        let p = Pattern::parse("foo | bar", PatternOptions::default());
+        // OR-set with two alternatives can't reduce to one bitmap.
+        assert!(p.cache_key().is_none());
+    }
+
+    #[test]
+    fn cache_key_for_exact_in_non_fuzzy_mode() {
+        let p = Pattern::parse(
+            "abc def",
+            PatternOptions { fuzzy: false, ..Default::default() },
+        );
+        // Both terms are Exact (not Fuzzy), still cacheable.
+        assert_eq!(p.cache_key().as_deref(), Some("abc\tdef"));
+    }
+
+    #[test]
+    fn cache_key_uncacheable_for_prefix_or_suffix() {
+        // ^foo and bar$ are not Fuzzy/Exact terms, so they can't
+        // refine — fzf treats them as uncacheable too.
+        let p = Pattern::parse("^foo", PatternOptions::default());
+        assert!(p.cache_key().is_none());
+        let p = Pattern::parse("bar$", PatternOptions::default());
+        assert!(p.cache_key().is_none());
+    }
+
+    #[test]
     fn empty_pattern_matches_anything() {
         let p = Pattern::parse("", PatternOptions::default());
         assert!(p.is_empty());
