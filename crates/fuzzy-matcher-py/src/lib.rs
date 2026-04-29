@@ -67,6 +67,16 @@ fn parse_algo(s: &str) -> PyResult<fm::FuzzyAlgo> {
     })
 }
 
+fn tiebreak_name(t: fm::Tiebreak) -> &'static str {
+    match t {
+        fm::Tiebreak::Chunk => "chunk",
+        fm::Tiebreak::Length => "length",
+        fm::Tiebreak::Pathname => "pathname",
+        fm::Tiebreak::Begin => "begin",
+        fm::Tiebreak::End => "end",
+    }
+}
+
 fn parse_tiebreak(s: &str) -> PyResult<fm::Tiebreak> {
     Ok(match s.to_ascii_lowercase().as_str() {
         "chunk" => fm::Tiebreak::Chunk,
@@ -108,7 +118,6 @@ fn build_pattern_opts(
 /// `offsets` — needed by `sort_key` to derive Chunk/Begin/End/Pathname
 /// tiebreaks correctly.
 #[pyclass]
-#[derive(Clone)]
 struct Match {
     #[pyo3(get)]
     score: i32,
@@ -299,17 +308,7 @@ fn sort_key(m: &Match, line: &str, tiebreaks: Vec<String>) -> PyResult<Vec<u16>>
 #[pyo3(signature = (scheme))]
 fn default_tiebreaks(scheme: &str) -> PyResult<Vec<String>> {
     let tbs = fm::default_tiebreaks_for_scheme(parse_scheme(scheme)?);
-    Ok(tbs
-        .into_iter()
-        .map(|t| match t {
-            fm::Tiebreak::Chunk => "chunk",
-            fm::Tiebreak::Length => "length",
-            fm::Tiebreak::Pathname => "pathname",
-            fm::Tiebreak::Begin => "begin",
-            fm::Tiebreak::End => "end",
-        })
-        .map(String::from)
-        .collect())
+    Ok(tbs.into_iter().map(tiebreak_name).map(String::from).collect())
 }
 
 #[pymodule]

@@ -13,18 +13,15 @@ use libfuzzer_sys::fuzz_target;
 use fuzzy_matcher::{Pattern, PatternOptions};
 
 fuzz_target!(|data: &[u8]| {
-    // First branch: only feed valid UTF-8 — exercises the common path.
+    // For valid UTF-8, `from_utf8_lossy` returns `Cow::Borrowed`, so
+    // the default-options path below covers both this case and the
+    // invalid-bytes case. Here we only need to exercise the
+    // *non-extended* code path, which the lossy branch doesn't.
     if let Ok(s) = std::str::from_utf8(data) {
-        let _ = Pattern::parse(s, PatternOptions::default());
-
-        // Also try non-extended mode — a separate code path inside
-        // the parser.
         let basic = PatternOptions { extended: false, ..PatternOptions::default() };
         let _ = Pattern::parse(s, basic);
     }
 
-    // Second branch: lossy conversion — catches anything that mishandles
-    // replacement characters or unusual UTF-8 boundaries.
     let lossy = String::from_utf8_lossy(data);
     let _ = Pattern::parse(&lossy, PatternOptions::default());
 });

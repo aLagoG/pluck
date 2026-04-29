@@ -15,7 +15,6 @@ use std::io::{self, Write};
 use crossterm::{
     cursor,
     event::{DisableMouseCapture, EnableMouseCapture},
-    style::Print,
     terminal::{self, Clear, ClearType},
     ExecutableCommand, QueueableCommand,
 };
@@ -136,6 +135,5 @@ pub(super) fn suspend_to_shell<W: Write>(
     }
     tty.queue(terminal::ScrollUp(height))?;
     tty.flush()?;
-    let _ = Print("");
     Ok(())
 }
