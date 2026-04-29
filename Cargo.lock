@@ -330,6 +330,7 @@ dependencies = [
  "crossterm",
  "fuzzy-matcher",
  "libc",
+ "memchr",
  "regex",
  "unicode-width",
 ]

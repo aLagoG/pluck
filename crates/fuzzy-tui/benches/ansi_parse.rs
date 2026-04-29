@@ -33,8 +33,37 @@ fn make_ansi_string() -> String {
 }
 
 fn ansi_regex() -> regex::Regex {
-    // The same baseline pattern fzf used for its regex comparison.
+    // Matches CSI sequences ending in any final byte (`m`, `J`, …).
     regex::Regex::new(r"\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]").unwrap()
+}
+
+/// Apples-to-apples regex implementation of `Decorated::parse` for
+/// the bench. Builds the same output struct so the comparison is
+/// fair (both pay for visible-text copy + decoration allocation).
+fn parse_with_regex(line: &str, re: &regex::Regex) -> ansi::Decorated {
+    let mut out = ansi::Decorated::default();
+    let mut last = 0usize;
+    let mut visible_runes = 0usize;
+    for m in re.find_iter(line) {
+        if m.start() > last {
+            let chunk = &line[last..m.start()];
+            out.visible.push_str(chunk);
+            visible_runes += if chunk.is_ascii() {
+                chunk.len()
+            } else {
+                chunk.chars().count()
+            };
+        }
+        if line[m.start()..m.end()].ends_with('m') {
+            out.decorations
+                .push((visible_runes, line[m.start()..m.end()].to_string()));
+        }
+        last = m.end();
+    }
+    if last < line.len() {
+        out.visible.push_str(&line[last..]);
+    }
+    out
 }
 
 fn bench_decoder(c: &mut Criterion) {
@@ -42,20 +71,12 @@ fn bench_decoder(c: &mut Criterion) {
 
     let mut g = c.benchmark_group("ansi_parse");
     g.throughput(Throughput::Bytes(s.len() as u64));
-    g.bench_function("hand_state_machine", |b| {
+    g.bench_function("hand_memchr", |b| {
         b.iter(|| Decorated::parse(black_box(&s)));
     });
     let re = ansi_regex();
-    g.bench_function("regex_baseline", |b| {
-        b.iter(|| {
-            let mut rest = s.as_str();
-            loop {
-                match re.find(black_box(rest)) {
-                    Some(m) => rest = &rest[m.end()..],
-                    None => break,
-                }
-            }
-        });
+    g.bench_function("regex_equivalent", |b| {
+        b.iter(|| parse_with_regex(black_box(&s), &re));
     });
     g.finish();
 }
