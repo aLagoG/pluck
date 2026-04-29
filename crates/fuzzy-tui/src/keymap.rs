@@ -139,6 +139,14 @@ pub fn format_key(key: &Key) -> String {
     s
 }
 
+/// Case-insensitive (ASCII) `str::strip_prefix`. Avoids allocating
+/// a lowercased copy of the input just to compare prefixes.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
 /// Parse a single key spec like `ctrl-a` or `shift-tab`. Returns
 /// `None` if the spec is malformed.
 pub fn parse_key(spec: &str) -> Option<Key> {
@@ -150,20 +158,23 @@ pub fn parse_key(spec: &str) -> Option<Key> {
     // with SHIFT or it silently never fires.
     let mut rest = spec.trim();
     let mut mods = KeyModifiers::NONE;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        if lower.starts_with("ctrl-") {
-            mods |= KeyModifiers::CONTROL;
-            rest = &rest[5..];
-        } else if lower.starts_with("alt-") {
-            mods |= KeyModifiers::ALT;
-            rest = &rest[4..];
-        } else if lower.starts_with("shift-") {
-            mods |= KeyModifiers::SHIFT;
-            rest = &rest[6..];
-        } else {
-            break;
+    // (prefix, modifier-bit) table — keeps the magic numbers out of
+    // the slice indexing and lets us check case-insensitively in one
+    // place instead of allocating a lowercased copy per iteration.
+    const PREFIXES: &[(&str, KeyModifiers)] = &[
+        ("ctrl-", KeyModifiers::CONTROL),
+        ("alt-", KeyModifiers::ALT),
+        ("shift-", KeyModifiers::SHIFT),
+    ];
+    'outer: loop {
+        for (prefix, bit) in PREFIXES {
+            if let Some(stripped) = strip_prefix_ci(rest, prefix) {
+                mods |= *bit;
+                rest = stripped;
+                continue 'outer;
+            }
         }
+        break;
     }
     // Single uppercase ASCII char carries an implicit SHIFT modifier
     // to match what terminals actually emit for that keypress.

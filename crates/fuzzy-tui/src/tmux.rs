@@ -27,27 +27,13 @@ pub fn relaunch_in_tmux_popup(spec: Option<&str>) -> ExitCode {
     // Atomically create both files (O_EXCL + 0600). They auto-delete
     // when their `NamedTempFile` is dropped — which happens on every
     // exit path from this function, including early returns on error.
-    let in_file = match tempfile::Builder::new()
-        .prefix("fuzzy-tui-")
-        .suffix(".in")
-        .tempfile()
-    {
+    let in_file = match make_tempfile(".in") {
         Ok(f) => f,
-        Err(e) => {
-            eprintln!("fuzzy-tui: --tmux: tempfile create failed: {e}");
-            return ExitCode::from(2);
-        }
+        Err(code) => return code,
     };
-    let out_file = match tempfile::Builder::new()
-        .prefix("fuzzy-tui-")
-        .suffix(".out")
-        .tempfile()
-    {
+    let out_file = match make_tempfile(".out") {
         Ok(f) => f,
-        Err(e) => {
-            eprintln!("fuzzy-tui: --tmux: tempfile create failed: {e}");
-            return ExitCode::from(2);
-        }
+        Err(code) => return code,
     };
 
     // Capture stdin into in_file. If stdin is a tty, leave it empty
@@ -123,6 +109,20 @@ pub fn relaunch_in_tmux_popup(spec: Option<&str>) -> ExitCode {
     // out of scope here.
 
     ExitCode::from(exit)
+}
+
+/// Atomically create a tempfile (O_EXCL + 0600) named
+/// `fuzzy-tui-XXXX<suffix>` in the OS temp dir. On failure, prints a
+/// stderr error and returns the exit code the caller should propagate.
+fn make_tempfile(suffix: &str) -> Result<tempfile::NamedTempFile, ExitCode> {
+    tempfile::Builder::new()
+        .prefix("fuzzy-tui-")
+        .suffix(suffix)
+        .tempfile()
+        .map_err(|e| {
+            eprintln!("fuzzy-tui: --tmux: tempfile create failed: {e}");
+            ExitCode::from(2)
+        })
 }
 
 /// Parse `[POS][,WIDTH,HEIGHT]`. POS is currently informational only.

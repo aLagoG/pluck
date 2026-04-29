@@ -312,18 +312,21 @@ fn match_with_nth(
     for part in parts {
         let chars = Chars::from_str(&part.text);
         if let Some(mut m) = pattern.match_against(scoring, &chars, Some(slab)) {
-            // Translate offsets and rune positions back into the
-            // *original* line. The matcher returns rune indices into
-            // `part.text`; we need rune indices into `input`, so the
-            // shift is the rune count of `input[..prefix_length]`,
-            // not the byte count. (Previously we added `prefix_length`
-            // verbatim, which silently gave wrong positions whenever
-            // anything before the matched field was non-ASCII.)
-            let prefix_runes = input[..part.prefix_length].chars().count() as i32;
+            // Translate offsets and rune positions into the *original*
+            // line. The matcher returns rune indices into `part.text`;
+            // we shift by the rune count of `input[..prefix_length]`,
+            // not the byte count. ASCII prefix → byte len == rune
+            // count, so skip the chars() walk on the common path.
+            let prefix_bytes = &input.as_bytes()[..part.prefix_length];
+            let prefix_runes = if prefix_bytes.is_ascii() {
+                part.prefix_length as i32
+            } else {
+                input[..part.prefix_length].chars().count() as i32
+            };
             for off in &mut m.offsets {
-                // Skip the inverted-success sentinel `(-1, -1)` so it
-                // doesn't get shifted into a real-looking position.
-                if off.0 < 0 || off.1 < 0 {
+                // Skip the inverted-success sentinel; shifting it
+                // would turn it into a real-looking position.
+                if *off == crate::NO_POSITION {
                     continue;
                 }
                 off.0 += prefix_runes;
@@ -480,7 +483,7 @@ mod tests {
 
     #[test]
     fn nth_mode_skips_inverted_success_sentinel() {
-        // Regression for the (-1, -1) sentinel: a query like `!zzz`
+        // Regression for the NO_POSITION sentinel: a query like `!zzz`
         // satisfies the AND-set via the inverted-no-match path. The
         // sentinel offset must not be shifted into a real-looking
         // position by the prefix translation.
@@ -492,7 +495,11 @@ mod tests {
         };
         let mut m = Matcher::new("!zzz", opts);
         let res = m.match_str("café,bar").expect("should match (no zzz)");
-        assert_eq!(res.offsets[0], (-1, -1), "sentinel must survive translation");
+        assert_eq!(
+            res.offsets[0],
+            crate::NO_POSITION,
+            "sentinel must survive translation",
+        );
     }
 
     #[test]

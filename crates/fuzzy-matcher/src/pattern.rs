@@ -126,11 +126,21 @@ pub struct PatternMatch {
     /// Sum of per-term scores.
     pub score: i32,
     /// `(start, end)` from the *first* matching term in each term set.
-    /// In extended mode, one entry per AND clause.
+    /// In extended mode, one entry per AND clause. The sentinel
+    /// [`NO_POSITION`] marks an AND-set satisfied solely by an
+    /// inverted-no-match term — consumers that derive bounds from
+    /// these (the renderer, sort tiebreaks, prefix translation) skip
+    /// it via `b < e`.
     pub offsets: Vec<(i32, i32)>,
     /// Optional rune positions (only when `with_pos` was requested).
     pub positions: Option<Vec<usize>>,
 }
+
+/// Sentinel offset for an AND-set satisfied by an inverted-success
+/// term (e.g. `!foo` where the input contains no `foo`). Carries no
+/// real position; consumers skip it via `b < e` or an explicit
+/// `< 0` guard before doing arithmetic on it.
+pub const NO_POSITION: (i32, i32) = (-1, -1);
 
 impl Pattern {
     /// Parse a query string into a `Pattern`.
@@ -398,13 +408,12 @@ impl Pattern {
                     }
                     break;
                 } else if term.inv {
-                    // Negated term did not match ⇒ AND-set is satisfied
-                    // by this term alone (with score 0). Sentinel
-                    // offset `(-1, -1)` means "no real match position";
-                    // `bounds()` and `match_with_nth` skip it instead
-                    // of treating it as a real position.
+                    // Negated term did not match ⇒ AND-set is
+                    // satisfied by this term alone (with score 0).
+                    // `NO_POSITION` is the sentinel; consumers skip
+                    // it instead of treating it as a real position.
                     matched = true;
-                    offset = (-1, -1);
+                    offset = NO_POSITION;
                     current_score = 0;
                     continue;
                 }

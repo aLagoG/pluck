@@ -142,7 +142,7 @@ impl Match {
 }
 
 fn pattern_match_to_match(m: fm::PatternMatch) -> Match {
-    let (start, end) = m.offsets.first().copied().unwrap_or((-1, -1));
+    let (start, end) = m.offsets.first().copied().unwrap_or(fm::NO_POSITION);
     Match {
         score: m.score,
         start,

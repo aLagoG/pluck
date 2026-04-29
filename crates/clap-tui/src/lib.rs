@@ -310,7 +310,13 @@ fn args_loop(leaf: &Command, globals: &[Arg]) -> Result<Vec<String>, Error> {
             return Ok(Vec::new());
         }
         let chosen = match pick_args(leaf, &entries) {
-            Ok(c) => c,
+            // Successful re-mark resets the consecutive-cancel
+            // counter — the user demonstrated they're not just
+            // hammering Esc.
+            Ok(c) => {
+                last_was_value_cancel = false;
+                c
+            }
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(e) => return Err(e),
         };
@@ -606,17 +612,7 @@ fn pick_args<'a>(
     let user_marked: Vec<String> = if lines.iter().any(|l| l == NO_ARGS_SENTINEL) {
         Vec::new()
     } else {
-        lines
-            .into_iter()
-            .map(|l| {
-                let first_col = l.split('\t').next().unwrap_or(&l);
-                first_col
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(first_col)
-                    .to_string()
-            })
-            .collect()
+        lines.into_iter().map(|l| canonical_label(&l)).collect()
     };
 
     // Build the set of labels we actually need to resolve: user-marked

@@ -34,6 +34,7 @@ pub use chunk_cache::{ChunkBitmap, ChunkCache, CHUNK_SIZE};
 pub use matcher::{Matcher, MatcherOptions};
 pub use pattern::{
     CaseMode, FuzzyAlgo, Pattern, PatternMatch, PatternOptions, Term, TermSet, TermType,
+    NO_POSITION,
 };
 pub use score::{Scheme, Scoring};
 pub use slab::Slab;
