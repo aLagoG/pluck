@@ -50,7 +50,74 @@ use crossterm::{
     QueueableCommand,
 };
 use fuzzy_tui::input::{walk_files, WalkerOpts};
-use fuzzy_tui::tui::{self, InteractiveOptions, Outcome};
+use fuzzy_tui::tui::{self, InteractiveOptions, Outcome, Theme};
+
+/// Knobs the caller can tweak without touching every prompt site.
+/// Construct via `Config::default()` and override fields as needed:
+///
+/// ```no_run
+/// let cfg = clap_tui::Config {
+///     walker_root: std::path::PathBuf::from("/tmp"),
+///     walker_hidden: true,
+///     ..clap_tui::Config::default()
+/// };
+/// ```
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Root directory the file-path walker starts from. `./` by default.
+    pub walker_root: std::path::PathBuf,
+    /// Include dotfiles/dotdirs in the file walker. Off by default.
+    pub walker_hidden: bool,
+    /// Follow symlinks during the walk. Off by default.
+    pub walker_follow: bool,
+    /// Visual theme used by every picker. Defaults to `Theme::DARK`.
+    pub theme: Theme,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            walker_root: std::path::PathBuf::from("."),
+            walker_hidden: false,
+            walker_follow: false,
+            theme: Theme::DARK,
+        }
+    }
+}
+
+thread_local! {
+    /// Active `Config` while a `run_with_config` call is in flight.
+    /// Plumbing `Config` through every helper would noise up the
+    /// signatures; a thread-local keeps the prompt-layer code small
+    /// while still letting the caller override defaults.
+    static ACTIVE_CONFIG: std::cell::RefCell<Config> = std::cell::RefCell::new(Config::default());
+}
+
+fn with_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+    ACTIVE_CONFIG.with(|c| f(&c.borrow()))
+}
+
+/// Returns `true` if any of `argv` looks like our trigger flag
+/// (`--interactive` or `-i`). Convenience for the common idiom:
+///
+/// ```no_run
+/// use clap::{CommandFactory, Parser};
+/// # #[derive(Parser)] struct Cli {}
+/// if clap_tui::wants_interactive(std::env::args()) {
+///     let argv = clap_tui::run(Cli::command()).unwrap();
+///     Cli::parse_from(argv);
+/// } else {
+///     Cli::parse();
+/// }
+/// ```
+pub fn wants_interactive<I, S>(argv: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    argv.into_iter()
+        .any(|a| matches!(a.as_ref(), "--interactive" | "-i"))
+}
 
 /// Errors `run` can produce. Anything we can't handle (TTY missing,
 /// user cancelled, malformed `Command` tree) collapses into one of
@@ -80,9 +147,26 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Drive the interactive flow against `cmd` and return the resulting
-/// argv (program name first, ready to pass to `get_matches_from`).
+/// Drive the interactive flow against `cmd` with the default `Config`
+/// and return the resulting argv (program name first, ready to pass to
+/// `get_matches_from`). Convenience wrapper over `run_with_config`.
 pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
+    run_with_config(cmd, Config::default())
+}
+
+/// Same as `run`, but lets you override the file-walker root, walker
+/// flags, and visual theme. Other knobs (animation, mouse, etc.)
+/// inherit from fuzzy-tui's `InteractiveOptions::default`.
+pub fn run_with_config(cmd: Command, config: Config) -> Result<Vec<String>, Error> {
+    ACTIVE_CONFIG.with(|c| *c.borrow_mut() = config);
+    let result = run_inner(cmd);
+    // Always reset, even on error, so leftover state doesn't leak
+    // into a subsequent call (e.g. test harnesses, REPL hosts).
+    ACTIVE_CONFIG.with(|c| *c.borrow_mut() = Config::default());
+    result
+}
+
+fn run_inner(cmd: Command) -> Result<Vec<String>, Error> {
     let program = cmd.get_name().to_string();
     let mut argv: Vec<String> = vec![program];
 
@@ -201,12 +285,14 @@ const NO_ARGS_SENTINEL: &str = "<none — skip optional args>";
 
 /// Default options shared by every picker we open. Centralised so a
 /// terminal that renders the per-rune red highlight subtly still has
-/// the reverse-highlighted cursor row to navigate by.
+/// the reverse-highlighted cursor row to navigate by. Pulls the
+/// theme from the active `Config`.
 fn picker_opts(prompt: &str, headers: Vec<String>) -> InteractiveOptions {
     InteractiveOptions {
         prompt: prompt.to_string(),
         header_lines: headers,
         highlight_line: true,
+        theme: with_config(|c| c.theme),
         ..InteractiveOptions::default()
     }
 }
@@ -594,38 +680,23 @@ fn prefill_hint(arg: &Arg) -> Option<String> {
 /// Return a list of paths to fuzzy-pick from for known path hints,
 /// or `None` for hints that don't map to a walker (e.g. `Url`).
 fn walker_for_hint(hint: ValueHint) -> Result<Option<Vec<String>>, Error> {
+    let (root, hidden, follow) =
+        with_config(|c| (c.walker_root.clone(), c.walker_hidden, c.walker_follow));
     let opts = match hint {
-        ValueHint::FilePath => WalkerOpts {
-            file: true,
-            dir: false,
-            hidden: false,
-            follow: false,
-        },
-        ValueHint::DirPath => WalkerOpts {
-            file: false,
-            dir: true,
-            hidden: false,
-            follow: false,
-        },
-        ValueHint::AnyPath => WalkerOpts {
-            file: true,
-            dir: true,
-            hidden: false,
-            follow: false,
-        },
+        ValueHint::FilePath => WalkerOpts { file: true, dir: false, hidden, follow },
+        ValueHint::DirPath => WalkerOpts { file: false, dir: true, hidden, follow },
+        ValueHint::AnyPath => WalkerOpts { file: true, dir: true, hidden, follow },
         ValueHint::ExecutablePath => {
-            // Walk current dir for files, then keep only the ones
-            // with the executable bit set on at least one of u/g/o.
             let all = walk_files(
-                Path::new("."),
-                &WalkerOpts { file: true, dir: false, hidden: false, follow: false },
+                &root,
+                &WalkerOpts { file: true, dir: false, hidden, follow },
             )?;
             let exe: Vec<String> = all.into_iter().filter(|p| is_executable(Path::new(p))).collect();
             return Ok(Some(exe));
         }
         _ => return Ok(None),
     };
-    Ok(Some(walk_files(Path::new("."), &opts)?))
+    Ok(Some(walk_files(&root, &opts)?))
 }
 
 #[cfg(unix)]
@@ -976,6 +1047,14 @@ mod tests {
     #[test]
     fn prefill_hint_returns_none_for_plain_arg() {
         assert!(prefill_hint(&Arg::new("x").long("x")).is_none());
+    }
+
+    #[test]
+    fn wants_interactive_detects_long_and_short_flags() {
+        assert!(wants_interactive(["myapp", "--interactive"]));
+        assert!(wants_interactive(["myapp", "build", "-i"]));
+        assert!(!wants_interactive(["myapp", "build"]));
+        assert!(!wants_interactive(["myapp", "--interactive=foo"])); // exact match only
     }
 
     #[test]

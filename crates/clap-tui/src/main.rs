@@ -62,7 +62,30 @@ enum Format {
 }
 
 fn main() -> ExitCode {
+    // Two equivalent ways to enter interactive mode:
+    //   - the `interactive` subcommand (handled by clap)
+    //   - the `--interactive` / `-i` flag anywhere in argv (handled here)
+    if clap_tui::wants_interactive(std::env::args()) {
+        return enter_interactive();
+    }
     dispatch(Cli::parse())
+}
+
+fn enter_interactive() -> ExitCode {
+    match clap_tui::run(Cli::command()) {
+        Ok(argv) => {
+            eprintln!("clap-tui-demo: replaying as `{}`", argv.join(" "));
+            dispatch(Cli::parse_from(argv))
+        }
+        Err(clap_tui::Error::Cancelled) => {
+            eprintln!("cancelled");
+            ExitCode::from(130)
+        }
+        Err(e) => {
+            eprintln!("clap-tui-demo: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn dispatch(cli: Cli) -> ExitCode {
@@ -103,19 +126,6 @@ fn dispatch(cli: Cli) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Cmd::Interactive => match clap_tui::run(Cli::command()) {
-            Ok(argv) => {
-                eprintln!("clap-tui-demo: replaying as `{}`", argv.join(" "));
-                dispatch(Cli::parse_from(argv))
-            }
-            Err(clap_tui::Error::Cancelled) => {
-                eprintln!("cancelled");
-                ExitCode::from(130)
-            }
-            Err(e) => {
-                eprintln!("clap-tui-demo: {e}");
-                ExitCode::from(1)
-            }
-        },
+        Cmd::Interactive => enter_interactive(),
     }
 }
