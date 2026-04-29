@@ -110,9 +110,22 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
         pick_args(&visible_args)?
     };
 
-    for arg in to_prompt {
+    // Emit non-`is_last` args first, then `--`, then `is_last` args.
+    // Clap's `--` placement rule means anything `last(true)` must
+    // appear after a literal `--` separator.
+    let (early, last): (Vec<&Arg>, Vec<&Arg>) =
+        to_prompt.into_iter().partition(|a| !a.is_last_set());
+    for arg in early {
         if let Some(pieces) = prompt_for_arg(arg)? {
             argv.extend(pieces);
+        }
+    }
+    if !last.is_empty() {
+        argv.push("--".to_string());
+        for arg in last {
+            if let Some(pieces) = prompt_for_arg(arg)? {
+                argv.extend(pieces);
+            }
         }
     }
     Ok(argv)
@@ -288,10 +301,14 @@ fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
 /// append. `None` means "user opted to skip this optional arg".
 fn prompt_for_arg(arg: &Arg) -> Result<Option<Vec<String>>, Error> {
     let label = arg_label(arg);
+    let hint = prefill_hint(arg);
+    let hint_suffix = hint
+        .as_deref()
+        .map(|h| format!(" {h}"))
+        .unwrap_or_default();
 
     match arg.get_action() {
         ArgAction::SetTrue | ArgAction::SetFalse => {
-            // Boolean flag — the user already opted in by marking it.
             return Ok(Some(vec![arg_flag_form(arg)]));
         }
         ArgAction::Count => {
@@ -303,7 +320,7 @@ fn prompt_for_arg(arg: &Arg) -> Result<Option<Vec<String>>, Error> {
             let mut out = Vec::new();
             loop {
                 let v = read_line(&format!(
-                    "{label} (Enter on empty line to stop): "
+                    "{label}{hint_suffix} (Enter on empty line to stop): "
                 ))?;
                 if v.is_empty() {
                     break;
@@ -330,12 +347,61 @@ fn prompt_for_arg(arg: &Arg) -> Result<Option<Vec<String>>, Error> {
         return pick_value(arg, values).map(Some);
     }
 
-    // Free-form value via the line editor.
-    let typed = read_line(&format!("{label}: "))?;
-    if typed.is_empty() && !arg.is_required_set() {
+    // Free-form value via the line editor. Multi-value args
+    // (`get_num_args` >= 2) loop through value_names so we collect
+    // the right number of tokens.
+    let n_values = arg.get_num_args().map_or(1, |r| r.max_values()).max(1);
+    let value_names: Vec<String> = arg
+        .get_value_names()
+        .map(|ns| ns.iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    let mut collected = Vec::with_capacity(n_values);
+    for i in 0..n_values {
+        let slot = value_names.get(i).cloned().unwrap_or_else(|| label.clone());
+        let typed = read_line(&format!("{slot}{hint_suffix}: "))?;
+        if typed.is_empty() {
+            // Empty on the first slot of an optional arg means "skip
+            // entirely". Otherwise we have to commit what we have.
+            if i == 0 && !arg.is_required_set() {
+                return Ok(None);
+            }
+            break;
+        }
+        collected.push(typed);
+    }
+    if collected.is_empty() {
         return Ok(None);
     }
-    Ok(Some(arg_with_value(arg, typed)))
+    Ok(Some(arg_with_values(arg, &collected)))
+}
+
+/// Format a `[default: …]` / `[env $VAR=…]` / `[required]` suffix for
+/// an arg's prompt. Returns `None` when there's nothing to show.
+fn prefill_hint(arg: &Arg) -> Option<String> {
+    let mut bits: Vec<String> = Vec::new();
+    if arg.is_required_set() {
+        bits.push("required".to_string());
+    }
+    let defaults: Vec<String> = arg
+        .get_default_values()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    if !defaults.is_empty() {
+        bits.push(format!("default: {}", defaults.join(", ")));
+    }
+    if let Some(env_name) = arg.get_env() {
+        let name = env_name.to_string_lossy();
+        match std::env::var(env_name) {
+            Ok(v) => bits.push(format!("env ${name}={v}")),
+            Err(_) => bits.push(format!("env ${name}")),
+        }
+    }
+    if bits.is_empty() {
+        None
+    } else {
+        Some(format!("[{}]", bits.join("; ")))
+    }
 }
 
 /// Return a list of paths to fuzzy-pick from for known path hints,
@@ -382,13 +448,32 @@ fn pick_value(arg: &Arg, values: Vec<String>) -> Result<Vec<String>, Error> {
     Ok(arg_with_value(arg, v))
 }
 
-/// Build the `["--long", "VALUE"]`, `["-X", "VALUE"]`, or `["VALUE"]`
-/// (positional) argv slice for one argument.
+/// Build the argv slice for one named/positional argument. For
+/// `require_equals(true)` named args we emit a single `--name=value`
+/// token (same shape clap accepts on the CLI).
 fn arg_with_value(arg: &Arg, value: String) -> Vec<String> {
     if arg.is_positional() {
         vec![value]
+    } else if arg.is_require_equals_set() {
+        vec![format!("{}={value}", arg_flag_form(arg))]
     } else {
         vec![arg_flag_form(arg), value]
+    }
+}
+
+/// Multi-value variant of `arg_with_value`. For positional args the
+/// values flatten directly; for named args we emit one flag followed
+/// by all values (matching clap's `num_args(N)` parsing).
+fn arg_with_values(arg: &Arg, values: &[String]) -> Vec<String> {
+    if arg.is_positional() {
+        values.to_vec()
+    } else if arg.is_require_equals_set() && values.len() == 1 {
+        vec![format!("{}={}", arg_flag_form(arg), values[0])]
+    } else {
+        let mut out = Vec::with_capacity(values.len() + 1);
+        out.push(arg_flag_form(arg));
+        out.extend(values.iter().cloned());
+        out
     }
 }
 
@@ -539,6 +624,48 @@ mod tests {
         let ids: Vec<&str> = v.iter().map(|a| a.get_id().as_str()).collect();
         assert!(!ids.contains(&"secret"), "hidden arg leaked through");
         assert_eq!(ids, vec!["c", "b", "a"]);
+    }
+
+    #[test]
+    fn arg_with_value_uses_equals_form_when_required() {
+        let a = Arg::new("profile").long("profile").require_equals(true);
+        assert_eq!(arg_with_value(&a, "release".into()), vec!["--profile=release"]);
+    }
+
+    #[test]
+    fn arg_with_values_emits_one_flag_then_all_values() {
+        // num_args(2): --bind HOST PORT
+        let a = Arg::new("bind").long("bind");
+        assert_eq!(
+            arg_with_values(&a, &["localhost".into(), "8080".into()]),
+            vec!["--bind", "localhost", "8080"]
+        );
+        let pos = Arg::new("paths");
+        assert_eq!(
+            arg_with_values(&pos, &["a".into(), "b".into()]),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn prefill_hint_combines_required_default_and_env() {
+        let env_name = "CLAP_TUI_TEST_PREFILL_HINT";
+        std::env::set_var(env_name, "from-env");
+        let a = Arg::new("port")
+            .long("port")
+            .required(true)
+            .default_value("8080")
+            .env(env_name);
+        let h = prefill_hint(&a).unwrap();
+        assert!(h.contains("required"), "missing required: {h}");
+        assert!(h.contains("default: 8080"), "missing default: {h}");
+        assert!(h.contains("env $CLAP_TUI_TEST_PREFILL_HINT=from-env"), "missing env: {h}");
+        std::env::remove_var(env_name);
+    }
+
+    #[test]
+    fn prefill_hint_returns_none_for_plain_arg() {
+        assert!(prefill_hint(&Arg::new("x").long("x")).is_none());
     }
 
     #[test]
