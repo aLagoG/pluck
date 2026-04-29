@@ -1138,10 +1138,24 @@ fn dispatch_action(state: &mut State, action: &KeyAction) -> Action {
 }
 
 fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> {
+    let (cols, _) = terminal::size()?;
+    render_with_cols(out, state, top, cols)
+}
+
+/// Body of `render` with the terminal width supplied. Pulled out so
+/// the bench harness can avoid the `terminal::size()` syscall (which
+/// falls back to spawning `tput` when we're not on a TTY — easily 5+
+/// ms per call, dwarfing the actual render work).
+fn render_with_cols<W: Write>(
+    out: &mut W,
+    state: &mut State,
+    top: u16,
+    cols: u16,
+) -> io::Result<()> {
     let total = state.inputs.len();
     let matched = state.hits.len();
 
-    let geom = compute_geom(state, top)?;
+    let geom = compute_geom(state, top, cols);
 
     // If a border is configured, draw the box first; everything else
     // renders inside it.
@@ -1785,8 +1799,7 @@ fn render_preview<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Resu
     Ok(())
 }
 
-fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
-    let (cols, _) = terminal::size()?;
+fn compute_geom(state: &State, top: u16, cols: u16) -> Geom {
     let m = state.margin;
     let pane_top = top.saturating_add(m.top);
     let pane_left = m.left;
@@ -1817,7 +1830,7 @@ fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
             (inner_top, inner_left, inner_width, inner_height, 0, 0, 0, 0)
         };
 
-    Ok(Geom {
+    Geom {
         pane_top,
         pane_left,
         pane_width,
@@ -1830,7 +1843,7 @@ fn compute_geom(state: &State, top: u16) -> io::Result<Geom> {
         preview_left,
         preview_width,
         preview_height,
-    })
+    }
 }
 
 /// Split a rectangle for the preview pane. Returns
@@ -1881,4 +1894,66 @@ fn draw_border<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Result<
     out.queue(Print(br))?;
     out.queue(ResetColor)?;
     Ok(())
+}
+
+/// Bench-only entry points into the render loop. Hidden from the
+/// public docs since the API is volatile and not for downstream use.
+/// The `bench/render.rs` criterion harness drives `render_once` with
+/// synthetic States across a matrix of input shapes.
+#[doc(hidden)]
+pub mod bench_api {
+    use super::*;
+
+    /// Opaque wrapper over `State`. Built once per scenario; the
+    /// criterion harness invokes `render_once` against it many times.
+    pub struct BenchState(State);
+
+    /// Build a `State` with the same field-by-field setup `run` does,
+    /// drive the matcher to populate `hits` for `query`, and return.
+    pub fn make(inputs: Vec<String>, opts: InteractiveOptions, query: &str) -> BenchState {
+        let height = opts.height.max(4);
+        let tiebreaks = default_tiebreaks_for_scheme(opts.scheme);
+        let mut state = State::new(inputs, opts.matcher_opts, tiebreaks);
+        state.multi = opts.multi;
+        state.prompt = opts.prompt;
+        state.header_lines = opts.header_lines;
+        state.reverse = opts.reverse;
+        state.height = height;
+        state.cycle = opts.cycle;
+        state.theme = opts.theme;
+        state.info = opts.info;
+        state.margin = opts.margin;
+        state.padding = opts.padding;
+        state.border = opts.border;
+        state.border_label = opts.border_label;
+        state.gap = opts.gap;
+        state.ellipsis = opts.ellipsis;
+        state.highlight_line = opts.highlight_line;
+        state.no_bold = opts.no_bold;
+        state.no_unicode = opts.no_unicode;
+        state.tabstop = opts.tabstop.max(1);
+        state.bindings = opts.bindings.into_iter().collect();
+        state.expect_keys = opts.expect_keys;
+        state.preview_cmd = opts.preview_cmd;
+        state.preview_provider = opts.preview_provider;
+        state.preview_window = opts.preview_window;
+        state.search_disabled = opts.search_disabled;
+        state.sort_disabled = opts.sort_disabled;
+        if !query.is_empty() {
+            state.set_query(query.to_string());
+        }
+        BenchState(state)
+    }
+
+    /// One render pass into `out` at a fixed terminal width. Skips
+    /// the `terminal::size()` call (which falls back to spawning
+    /// `tput` when stdout isn't a TTY — easily 5+ ms per call,
+    /// dwarfing the actual render work).
+    pub fn render_once<W: Write>(
+        state: &mut BenchState,
+        out: &mut W,
+        cols: u16,
+    ) -> io::Result<()> {
+        render_with_cols(out, &mut state.0, 0, cols)
+    }
 }

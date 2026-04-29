@@ -32,3 +32,7 @@ regex = { workspace = true }
 [[bench]]
 name = "ansi_parse"
 harness = false
+
+[[bench]]
+name = "render"
+harness = false
