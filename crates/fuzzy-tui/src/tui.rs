@@ -310,11 +310,15 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
 
     // If --ansi is on, decompose every input line so the matcher sees
     // visible text and we still have the SGR escapes for rendering.
+    // Move `inputs` into `originals` rather than cloning the whole
+    // Vec — for large lists this halves the peak Vec<String>
+    // allocation (was: inputs + clone-as-originals + visibles; now:
+    // originals + visibles).
     let (inputs, originals, decorations) = if opts.ansi {
-        let mut visibles = Vec::with_capacity(inputs.len());
-        let mut decs = Vec::with_capacity(inputs.len());
-        let originals = inputs.clone();
-        for line in &inputs {
+        let originals = inputs;
+        let mut visibles = Vec::with_capacity(originals.len());
+        let mut decs = Vec::with_capacity(originals.len());
+        for line in &originals {
             let d = Decorated::parse(line);
             visibles.push(d.visible);
             decs.push(d.decorations);
@@ -1409,28 +1413,37 @@ fn expanded_positions(
     if positions.is_empty() || tabstop == 0 || !original.contains('\t') {
         return positions.to_vec();
     }
+    // Walk in sorted order and keep a cursor into `sorted` so we
+    // never allocate a HashSet/HashMap. Render hot path — this runs
+    // per visible row per frame on every tab-bearing line.
     let ts = tabstop as usize;
-    let want: std::collections::HashSet<usize> = positions.iter().copied().collect();
-    let mut map: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::with_capacity(positions.len());
+    let mut sorted: Vec<usize> = positions.to_vec();
+    sorted.sort_unstable();
+    let mut out: Vec<usize> = Vec::with_capacity(positions.len());
+    let mut next = 0usize;
     let mut col = start_col;
     let mut expanded_idx = 0usize;
     for (orig_idx, c) in original.chars().enumerate() {
-        if want.contains(&orig_idx) {
-            map.insert(orig_idx, expanded_idx);
+        // Advance the cursor over any sorted positions that match
+        // here; a single rune can only ever appear once in `sorted`
+        // post-dedup, but we accept duplicates and emit each.
+        while next < sorted.len() && sorted[next] == orig_idx {
+            out.push(expanded_idx);
+            next += 1;
+        }
+        if next == sorted.len() {
+            break;
         }
         if c == '\t' {
-            let next = ((col / ts) + 1) * ts;
-            expanded_idx += next - col;
-            col = next;
+            let next_col = ((col / ts) + 1) * ts;
+            expanded_idx += next_col - col;
+            col = next_col;
         } else {
             expanded_idx += 1;
             col += c.width().unwrap_or(0);
         }
     }
-    // Preserve the input order (matters for callers that pass a
-    // sort-dependent vec).
-    positions.iter().filter_map(|p| map.get(p).copied()).collect()
+    out
 }
 
 /// Expand `\t` characters in `s` to spaces, padding to the next
@@ -1900,6 +1913,12 @@ fn draw_border<W: Write>(out: &mut W, state: &State, geom: &Geom) -> io::Result<
 /// public docs since the API is volatile and not for downstream use.
 /// The `bench/render.rs` criterion harness drives `render_once` with
 /// synthetic States across a matrix of input shapes.
+///
+/// Gated behind `cfg(any(test, feature = "bench"))` so downstream
+/// library consumers can't accidentally depend on this surface.
+/// `cargo bench -p fuzzy-tui --bench render` enables the feature
+/// automatically via the bench's `required-features = ["bench"]`.
+#[cfg(any(test, feature = "bench"))]
 #[doc(hidden)]
 pub mod bench_api {
     use super::*;

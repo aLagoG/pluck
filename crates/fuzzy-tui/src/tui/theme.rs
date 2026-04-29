@@ -1,6 +1,8 @@
 //! Visual accents used by the TUI. Mirrors fzf's `--color` token
 //! set, trimmed to the ones we currently render.
 
+use std::io::Write;
+
 use crossterm::style::Color;
 
 #[derive(Debug, Clone, Copy)]
@@ -97,7 +99,10 @@ impl Theme {
     /// Apply a `key:color,key:color` override list on top of a base
     /// theme. Unknown keys are silently ignored — fzf does the same
     /// and it matters when users carry over an `--color` from a
-    /// newer fzf.
+    /// newer fzf. Unparseable *colors* (typos like `prompt:re` for
+    /// `prompt:red`) emit a one-line stderr warning so users get a
+    /// signal — silently dropping them looks like the override
+    /// "didn't take" with no clue why.
     pub fn apply_overrides(mut self, spec: &str) -> Self {
         for part in spec.split(',') {
             let part = part.trim();
@@ -107,10 +112,16 @@ impl Theme {
             let Some((key, val)) = part.split_once(':') else {
                 continue;
             };
-            let Some(color) = parse_color(val.trim()) else {
+            let key = key.trim();
+            let val = val.trim();
+            let Some(color) = parse_color(val) else {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "fuzzy-tui: --color: ignoring `{key}:{val}` (unknown color value)",
+                );
                 continue;
             };
-            match key.trim() {
+            match key {
                 "fg" => self.fg = color,
                 "bg" => self.bg = color,
                 "prompt" => self.prompt = color,

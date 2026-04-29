@@ -142,23 +142,42 @@ pub fn format_key(key: &Key) -> String {
 /// Parse a single key spec like `ctrl-a` or `shift-tab`. Returns
 /// `None` if the spec is malformed.
 pub fn parse_key(spec: &str) -> Option<Key> {
-    let spec = spec.trim().to_ascii_lowercase();
+    // Strip the modifier prefixes case-insensitively but keep the
+    // original casing of the trailing key name. We need the original
+    // casing because a bare uppercase ASCII char (e.g. `X`) carries
+    // an implicit SHIFT modifier — terminals deliver Shift-X as
+    // `(Char('x'), SHIFT)`, so a binding written as `X` must register
+    // with SHIFT or it silently never fires.
+    let mut rest = spec.trim();
     let mut mods = KeyModifiers::NONE;
-    let mut rest = spec.as_str();
     loop {
-        if let Some(r) = rest.strip_prefix("ctrl-") {
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("ctrl-") {
             mods |= KeyModifiers::CONTROL;
-            rest = r;
-        } else if let Some(r) = rest.strip_prefix("alt-") {
+            rest = &rest[5..];
+        } else if lower.starts_with("alt-") {
             mods |= KeyModifiers::ALT;
-            rest = r;
-        } else if let Some(r) = rest.strip_prefix("shift-") {
+            rest = &rest[4..];
+        } else if lower.starts_with("shift-") {
             mods |= KeyModifiers::SHIFT;
-            rest = r;
+            rest = &rest[6..];
         } else {
             break;
         }
     }
+    // Single uppercase ASCII char carries an implicit SHIFT modifier
+    // to match what terminals actually emit for that keypress.
+    if rest.chars().count() == 1 {
+        if let Some(c) = rest.chars().next() {
+            if c.is_ascii_uppercase() {
+                mods |= KeyModifiers::SHIFT;
+            }
+        }
+    }
+    // Lowercase for the rest of the matching so name comparisons and
+    // the single-char `KeyCode::Char` payload agree with crossterm.
+    let lower = rest.to_ascii_lowercase();
+    let rest = lower.as_str();
     // Special case: terminals send Shift-Tab as a distinct keycode
     // (BackTab) rather than Tab + SHIFT modifier. Normalise here so
     // user bindings of `shift-tab` collide with the event we receive.
@@ -309,5 +328,28 @@ mod tests {
     fn errors_are_descriptive() {
         let e = parse_bind_spec("ctrl-a:wat").unwrap_err();
         assert!(e.contains("wat"));
+    }
+
+    #[test]
+    fn bare_uppercase_char_implies_shift() {
+        // Regression: `parse_key("X")` used to lowercase first and
+        // produce `(Char('x'), NONE)`, but the runtime event for
+        // Shift-X is `(Char('x'), SHIFT)` — so a binding `X:up`
+        // silently never fired.
+        let parsed = parse_key("X").unwrap();
+        assert_eq!(parsed.code, KeyCode::Char('x'));
+        assert!(parsed.mods.contains(KeyModifiers::SHIFT));
+
+        // Combining with explicit ctrl- prefix: `ctrl-X` is
+        // Ctrl-Shift-X.
+        let parsed = parse_key("ctrl-X").unwrap();
+        assert_eq!(parsed.code, KeyCode::Char('x'));
+        assert!(parsed.mods.contains(KeyModifiers::CONTROL));
+        assert!(parsed.mods.contains(KeyModifiers::SHIFT));
+
+        // Multi-char names like `up` aren't affected even if some
+        // letter happens to be uppercase in the input.
+        assert_eq!(parse_key("UP").unwrap().code, KeyCode::Up);
+        assert!(!parse_key("UP").unwrap().mods.contains(KeyModifiers::SHIFT));
     }
 }

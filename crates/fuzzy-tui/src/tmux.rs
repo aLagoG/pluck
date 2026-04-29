@@ -12,30 +12,60 @@ use std::process::{Command, ExitCode};
 /// Re-spawn ourselves inside a `tmux display-popup`. Stages stdin to
 /// a temp file (the popup can't inherit a piped stdin) and captures
 /// stdout to another temp file, then prints it after the popup exits.
+///
+/// **Security:** uses `tempfile::NamedTempFile`, which creates each
+/// file with `O_EXCL` + mode 0600 in the OS temp dir, then deletes
+/// it on drop. Earlier versions used predictable `/tmp/fuzzy-tui-{pid}.in`
+/// paths created via `File::create` (no `O_EXCL`), which let any
+/// local user pre-create the path as a symlink to a target the user
+/// could write to and have the user's stdin clobber it. The drop-on-
+/// scope-exit also fixes the cleanup leak when tmux invocation fails.
 pub fn relaunch_in_tmux_popup(spec: Option<&str>) -> ExitCode {
     let spec = spec.unwrap_or("center,80%,60%");
     let (width, height) = parse_tmux_size(spec).unwrap_or(("80%".into(), "60%".into()));
 
-    let pid = std::process::id();
-    let dir = std::env::temp_dir();
-    let in_path = dir.join(format!("fuzzy-tui-{pid}.in"));
-    let out_path = dir.join(format!("fuzzy-tui-{pid}.out"));
+    // Atomically create both files (O_EXCL + 0600). They auto-delete
+    // when their `NamedTempFile` is dropped — which happens on every
+    // exit path from this function, including early returns on error.
+    let in_file = match tempfile::Builder::new()
+        .prefix("fuzzy-tui-")
+        .suffix(".in")
+        .tempfile()
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("fuzzy-tui: --tmux: tempfile create failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let out_file = match tempfile::Builder::new()
+        .prefix("fuzzy-tui-")
+        .suffix(".out")
+        .tempfile()
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("fuzzy-tui: --tmux: tempfile create failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
-    // Capture stdin into in_path. If stdin is a tty, leave it empty
+    // Capture stdin into in_file. If stdin is a tty, leave it empty
     // so the inner invocation falls through to --cmd / walker.
     if !io::stdin().is_terminal() {
-        match std::fs::File::create(&in_path)
-            .and_then(|mut f| io::copy(&mut io::stdin(), &mut f).map(|_| f))
-        {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("fuzzy-tui: --tmux stdin stage failed: {e}");
-                return ExitCode::from(2);
-            }
+        let mut handle = in_file.reopen().unwrap_or_else(|_| {
+            // Fall back to opening the path directly if reopen() fails;
+            // the file's permissions still keep us safe.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(in_file.path())
+                .expect("opening just-created tempfile cannot fail")
+        });
+        if let Err(e) = io::copy(&mut io::stdin(), &mut handle) {
+            eprintln!("fuzzy-tui: --tmux stdin stage failed: {e}");
+            return ExitCode::from(2);
         }
     }
-    // Empty out file so we always have something to read after.
-    let _ = std::fs::File::create(&out_path);
 
     // Build the inner command. Strip --tmux from argv and add
     // --no-tmux so the inner invocation runs the picker for real.
@@ -67,8 +97,8 @@ pub fn relaunch_in_tmux_popup(spec: Option<&str>) -> ExitCode {
             .map(|a| sh_quote(a))
             .collect::<Vec<_>>()
             .join(" "),
-        sh_quote(&in_path.to_string_lossy()),
-        sh_quote(&out_path.to_string_lossy()),
+        sh_quote(&in_file.path().to_string_lossy()),
+        sh_quote(&out_file.path().to_string_lossy()),
     );
 
     let status = Command::new("tmux")
@@ -86,11 +116,11 @@ pub fn relaunch_in_tmux_popup(spec: Option<&str>) -> ExitCode {
         }
     };
 
-    if let Ok(body) = std::fs::read(&out_path) {
+    if let Ok(body) = std::fs::read(out_file.path()) {
         let _ = io::stdout().lock().write_all(&body);
     }
-    let _ = std::fs::remove_file(&in_path);
-    let _ = std::fs::remove_file(&out_path);
+    // Tempfiles delete themselves when `in_file` and `out_file` go
+    // out of scope here.
 
     ExitCode::from(exit)
 }

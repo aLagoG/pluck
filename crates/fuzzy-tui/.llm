@@ -59,9 +59,13 @@ Run with `cargo test -p fuzzy-tui`.
 
 ## Benches
 
-`benches/ansi_parse.rs` — guards the memchr ANSI decoder (1.43 GiB/s,
-won't let regex-equivalent get faster). Run with
-`cargo bench -p fuzzy-tui --bench ansi_parse`.
+- `benches/ansi_parse.rs` — guards the memchr ANSI decoder
+  (1.43 GiB/s, won't let regex-equivalent get faster). Run with
+  `cargo bench -p fuzzy-tui --bench ansi_parse`.
+- `benches/render.rs` — guards the render hot path across plain /
+  tabular / unicode / ansi / no-query / highlight-line shapes. Needs
+  the `bench` feature (auto-enabled via `required-features` so
+  `cargo bench -p fuzzy-tui --bench render` Just Works).
 
 ## Pre-commit (this crate)
 

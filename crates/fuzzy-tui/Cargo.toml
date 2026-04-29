@@ -21,6 +21,7 @@ clap = { workspace = true }
 crossterm = { workspace = true }
 libc = { workspace = true }
 memchr = { workspace = true }
+tempfile = "3"
 unicode-width = { workspace = true }
 
 [dev-dependencies]
@@ -29,6 +30,12 @@ criterion = { workspace = true }
 predicates = "3"
 regex = { workspace = true }
 
+[features]
+# Exposes `tui::bench_api` for the render bench harness. Off by
+# default so downstream library consumers don't see internals they
+# might accidentally depend on.
+bench = []
+
 [[bench]]
 name = "ansi_parse"
 harness = false
@@ -36,3 +43,4 @@ harness = false
 [[bench]]
 name = "render"
 harness = false
+required-features = ["bench"]
