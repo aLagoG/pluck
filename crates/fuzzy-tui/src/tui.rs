@@ -101,6 +101,25 @@ mod tests {
     }
 
     #[test]
+    fn expanded_positions_shifts_through_tabs() {
+        // "a\tb" with tabstop 8 expands to "a       b" (1 + 7 = 8 runes
+        // before 'b'). Position 0 stays at 0; position 2 (the 'b' in
+        // the original) lands at 8 in the expanded string.
+        assert_eq!(expanded_positions("a\tb", 8, 0, &[0, 2]), vec![0, 8]);
+        // "ab\tcd" with tabstop 4 expands to "ab  cd" (2 + 2 = 4 runes
+        // before 'c'). Original positions [0, 1, 3, 4] (a, b, c, d)
+        // map to [0, 1, 4, 5].
+        assert_eq!(
+            expanded_positions("ab\tcd", 4, 0, &[0, 1, 3, 4]),
+            vec![0, 1, 4, 5]
+        );
+        // No tabs → identity.
+        assert_eq!(expanded_positions("plain", 8, 0, &[0, 2, 4]), vec![0, 2, 4]);
+        // Empty positions → empty.
+        assert_eq!(expanded_positions("a\tb", 8, 0, &[]), Vec::<usize>::new());
+    }
+
+    #[test]
     fn truncate_drops_with_ellipsis() {
         // No truncation: returns the input plus its rune count.
         assert_eq!(
@@ -1257,11 +1276,15 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
         } else {
             state.decorations.get(hit.line_idx).map(|v| v.as_slice())
         };
-        // Tab expansion changes column positions, so when the line
-        // contains tabs we conservatively drop the per-rune highlight
-        // (the matcher's positions point into the un-expanded line).
+        // The matcher's positions are rune indices into the *original*
+        // line. After tab expansion the rune count grows (each tab
+        // becomes N spaces), so map those indices through
+        // `expanded_positions` to keep the highlight on the right
+        // glyphs. Projected display (`with_nth`) still drops the
+        // positions because the displayed text isn't what the matcher
+        // saw — there's no sound mapping.
         let has_tab = line.contains('\t');
-        let positions = if projected || has_tab { None } else { hit.positions.as_deref() };
+        let positions = if projected { None } else { hit.positions.as_deref() };
         // Expand tabs first, then truncate. Available width =
         // inner_width minus the 4 columns we already used for "> * ".
         let visible_cols = (pane_w as usize).saturating_sub(4);
@@ -1274,10 +1297,17 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
         };
         let (line_to_render, kept_runes) =
             truncate_to_width(line_for_render, visible_cols, &state.ellipsis);
-        // Drop any positions that fell off the right edge — otherwise
-        // they'd land on the ellipsis chars and highlight them.
-        let trimmed_positions: Option<Vec<usize>> =
-            positions.map(|p| p.iter().copied().filter(|i| *i < kept_runes).collect());
+        // Map positions through tab expansion (no-op when no tab),
+        // then drop any that fell off the right edge so they don't
+        // light up the ellipsis chars.
+        let trimmed_positions: Option<Vec<usize>> = positions.map(|p| {
+            let mapped = if has_tab {
+                expanded_positions(line, state.tabstop, 0, p)
+            } else {
+                p.to_vec()
+            };
+            mapped.into_iter().filter(|i| *i < kept_runes).collect()
+        });
         let hl = if cursor_here { state.theme.hl_plus } else { state.theme.hl };
         write_with_positions(
             out,
@@ -1350,6 +1380,43 @@ fn render<W: Write>(out: &mut W, state: &mut State, top: u16) -> io::Result<()> 
         stride: row_stride,
     };
     Ok(())
+}
+
+/// Map rune indices from the original string into the corresponding
+/// indices in `expand_tabs(original, tabstop, start_col)`. Each tab
+/// becomes one or more space runes, so positions after a tab shift.
+/// Positions outside `original` are silently dropped.
+fn expanded_positions(
+    original: &str,
+    tabstop: u16,
+    start_col: usize,
+    positions: &[usize],
+) -> Vec<usize> {
+    if positions.is_empty() || tabstop == 0 || !original.contains('\t') {
+        return positions.to_vec();
+    }
+    let ts = tabstop as usize;
+    let want: std::collections::HashSet<usize> = positions.iter().copied().collect();
+    let mut map: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::with_capacity(positions.len());
+    let mut col = start_col;
+    let mut expanded_idx = 0usize;
+    for (orig_idx, c) in original.chars().enumerate() {
+        if want.contains(&orig_idx) {
+            map.insert(orig_idx, expanded_idx);
+        }
+        if c == '\t' {
+            let next = ((col / ts) + 1) * ts;
+            expanded_idx += next - col;
+            col = next;
+        } else {
+            expanded_idx += 1;
+            col += c.width().unwrap_or(0);
+        }
+    }
+    // Preserve the input order (matters for callers that pass a
+    // sort-dependent vec).
+    positions.iter().filter_map(|p| map.get(p).copied()).collect()
 }
 
 /// Expand `\t` characters in `s` to spaces, padding to the next
