@@ -3,17 +3,22 @@
 //! Run normally:
 //!     clap-tui-demo greet --name=World --loud
 //!
-//! Or drop into the picker:
+//! Drop into the picker by any of:
 //!     clap-tui-demo interactive
+//!     clap-tui-demo --interactive
+//!     clap-tui-demo -i
+//!     CLAP_TUI=1 clap-tui-demo
 //!
-//! The `interactive` subcommand calls `clap_tui::run` on this CLI's
-//! own `Command`, gets back an argv, and dispatches it through
-//! `Cli::parse_from` — same code path as if it had been typed.
+//! The whole integration is one line — `clap_tui::parse::<Cli>()`
+//! is a drop-in for `Cli::parse()`. clap-tui detects the trigger
+//! tokens, drops into the picker if present, and otherwise hands
+//! off to clap. The triggers themselves are filtered from the
+//! picker so they don't appear as selectable subcommands/flags.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum, ValueHint};
 
 #[derive(Debug, Parser)]
 #[command(name = "clap-tui-demo", version, about)]
@@ -50,8 +55,6 @@ enum Cmd {
         #[arg(short, action = ArgAction::Count)]
         verbose: u8,
     },
-    /// Re-launch in interactive mode (drives `clap_tui::run`).
-    Interactive,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -62,30 +65,7 @@ enum Format {
 }
 
 fn main() -> ExitCode {
-    // Two equivalent ways to enter interactive mode:
-    //   - the `interactive` subcommand (handled by clap)
-    //   - the `--interactive` / `-i` flag anywhere in argv (handled here)
-    if clap_tui::wants_interactive(std::env::args()) {
-        return enter_interactive();
-    }
-    dispatch(Cli::parse())
-}
-
-fn enter_interactive() -> ExitCode {
-    match clap_tui::run(Cli::command()) {
-        Ok(argv) => {
-            eprintln!("clap-tui-demo: replaying as `{}`", argv.join(" "));
-            dispatch(Cli::parse_from(argv))
-        }
-        Err(clap_tui::Error::Cancelled) => {
-            eprintln!("cancelled");
-            ExitCode::from(130)
-        }
-        Err(e) => {
-            eprintln!("clap-tui-demo: {e}");
-            ExitCode::from(1)
-        }
-    }
+    dispatch(clap_tui::parse::<Cli>())
 }
 
 fn dispatch(cli: Cli) -> ExitCode {
@@ -126,6 +106,5 @@ fn dispatch(cli: Cli) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Cmd::Interactive => enter_interactive(),
     }
 }

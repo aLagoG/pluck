@@ -41,7 +41,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use clap::{Arg, ArgAction, Command, ValueHint};
+use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, ValueHint};
 use crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyModifiers},
@@ -76,6 +76,17 @@ pub struct Config {
     /// subcommand picker) sits. Defaults to `PreviewWindow::default()`
     /// — a 50% right-side pane.
     pub preview_window: PreviewWindow,
+    /// Tokens that, if present anywhere in argv, drop the user into
+    /// the picker. Subcommands and args matching any of these names
+    /// (with or without leading dashes) are also hidden from the
+    /// picker — selecting them would just re-enter interactive mode.
+    /// Default: `["interactive", "--interactive", "-i"]`.
+    pub triggers: Vec<String>,
+    /// Environment variable that, if set to any non-empty value, also
+    /// drops the user into the picker. Lets users opt into interactive
+    /// mode without modifying argv. `None` disables the env check.
+    /// Default: `Some("CLAP_TUI")`.
+    pub env_var: Option<String>,
 }
 
 impl Default for Config {
@@ -86,6 +97,12 @@ impl Default for Config {
             walker_follow: false,
             theme: Theme::DARK,
             preview_window: PreviewWindow::default(),
+            triggers: vec![
+                "interactive".to_string(),
+                "--interactive".to_string(),
+                "-i".to_string(),
+            ],
+            env_var: Some("CLAP_TUI".to_string()),
         }
     }
 }
@@ -102,26 +119,99 @@ fn with_config<R>(f: impl FnOnce(&Config) -> R) -> R {
     ACTIVE_CONFIG.with(|c| f(&c.borrow()))
 }
 
-/// Returns `true` if any of `argv` looks like our trigger flag
-/// (`--interactive` or `-i`). Convenience for the common idiom:
+/// Drop-in replacement for `clap::Parser::parse()` that drops into
+/// the fuzzy picker when one of the configured triggers (default:
+/// `interactive`, `--interactive`, `-i`, or the `CLAP_TUI` env var
+/// being set) is present, and falls through to the normal clap
+/// parse otherwise. The trigger tokens are stripped from argv
+/// before clap sees it, so the host CLI doesn't need to declare
+/// them as real args.
 ///
 /// ```no_run
-/// use clap::{CommandFactory, Parser};
+/// use clap::Parser;
 /// # #[derive(Parser)] struct Cli {}
-/// if clap_tui::wants_interactive(std::env::args()) {
-///     let argv = clap_tui::run(Cli::command()).unwrap();
-///     Cli::parse_from(argv);
-/// } else {
-///     Cli::parse();
+///
+/// fn main() {
+///     let cli: Cli = clap_tui::parse();
+///     // …dispatch on `cli`…
 /// }
 /// ```
+pub fn parse<C>() -> C
+where
+    C: CommandFactory + FromArgMatches,
+{
+    parse_with_config::<C>(Config::default())
+}
+
+/// Same as `parse` but with a custom `Config`. Useful when you want
+/// to override the trigger set, the walker root, the theme, or the
+/// preview pane placement.
+pub fn parse_with_config<C>(config: Config) -> C
+where
+    C: CommandFactory + FromArgMatches,
+{
+    let argv: Vec<String> = std::env::args().collect();
+
+    // Env-var trigger doesn't pollute argv; argv-token trigger means
+    // the user typed `--interactive` (or whatever) but the host CLI
+    // doesn't have to declare it.
+    let want_tui = env_says_yes(&config) || argv_has_trigger(&argv, &config.triggers);
+
+    if want_tui {
+        let assembled =
+            run_with_config(C::command(), config.clone()).unwrap_or_else(|e| match e {
+                Error::Cancelled => std::process::exit(130),
+                Error::Io(io) => {
+                    eprintln!("clap-tui: {io}");
+                    std::process::exit(2);
+                }
+            });
+        decode::<C>(assembled)
+    } else {
+        // Strip any trigger tokens before handing off to clap so the
+        // host CLI doesn't need to declare them.
+        let cleaned: Vec<String> = argv
+            .into_iter()
+            .filter(|a| !config.triggers.iter().any(|t| t == a))
+            .collect();
+        decode::<C>(cleaned)
+    }
+}
+
+fn decode<C>(argv: Vec<String>) -> C
+where
+    C: CommandFactory + FromArgMatches,
+{
+    let mut cmd = C::command();
+    let matches = cmd.try_get_matches_from_mut(argv).unwrap_or_else(|e| e.exit());
+    C::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+}
+
+fn env_says_yes(config: &Config) -> bool {
+    config
+        .env_var
+        .as_deref()
+        .and_then(|name| std::env::var_os(name))
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+}
+
+fn argv_has_trigger(argv: &[String], triggers: &[String]) -> bool {
+    argv.iter().any(|a| triggers.iter().any(|t| t == a))
+}
+
+/// Returns `true` if `argv` contains one of the default trigger
+/// tokens (`interactive`, `--interactive`, `-i`). Kept for users
+/// who want the predicate without the rest of `parse`'s wiring;
+/// most callers should prefer `clap_tui::parse`.
 pub fn wants_interactive<I, S>(argv: I) -> bool
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    let triggers = Config::default().triggers;
     argv.into_iter()
-        .any(|a| matches!(a.as_ref(), "--interactive" | "-i"))
+        .any(|a| triggers.iter().any(|t| t == a.as_ref()))
 }
 
 /// Errors `run` can produce. Anything we can't handle (TTY missing,
@@ -298,37 +388,23 @@ fn run_inner(cmd: Command) -> Result<Vec<String>, Error> {
 /// Esc semantics:
 /// - In the args picker: pop one level (back to subcommand picker).
 /// - In a value prompt: re-show the args picker so the user can
-///   re-mark without restarting.
-/// - In a value prompt *immediately after* re-entering from a prior
-///   value-prompt cancel: treat as "back up entirely" and propagate.
-///   Otherwise a user who keeps cancelling could loop forever.
+///   re-mark without losing the subcommand selection.
+/// - To bail out entirely from inside a value prompt: Esc to return
+///   to the args picker, then Esc again to pop back to the parent.
 fn args_loop(leaf: &Command, globals: &[Arg]) -> Result<Vec<String>, Error> {
-    let mut last_was_value_cancel = false;
     loop {
         let entries = build_entries(leaf, globals);
         if entries.is_empty() {
             return Ok(Vec::new());
         }
         let chosen = match pick_args(leaf, &entries) {
-            // Successful re-mark resets the consecutive-cancel
-            // counter — the user demonstrated they're not just
-            // hammering Esc.
-            Ok(c) => {
-                last_was_value_cancel = false;
-                c
-            }
+            Ok(c) => c,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(e) => return Err(e),
         };
         match prompt_all_values(&chosen) {
             Ok(pieces) => return Ok(pieces),
-            Err(Error::Cancelled) if last_was_value_cancel => {
-                return Err(Error::Cancelled);
-            }
-            Err(Error::Cancelled) => {
-                last_was_value_cancel = true;
-                continue;
-            }
+            Err(Error::Cancelled) => continue,
             Err(e) => return Err(e),
         }
     }
@@ -404,28 +480,53 @@ fn prompt_all_values(chosen: &[&Arg]) -> Result<Vec<String>, Error> {
     Ok(argv)
 }
 
-/// Subcommands the user should see: skip ones marked `hide(true)`
-/// and the auto-injected `help` subcommand. Sorted by `display_order`.
+/// Subcommands the user should see: skip ones marked `hide(true)`,
+/// the auto-injected `help` subcommand, and any subcommand whose
+/// name matches a trigger token (selecting `interactive` from the
+/// picker would just re-enter the picker). Sorted by `display_order`.
 fn visible_subcommands(cmd: &Command) -> Vec<&Command> {
+    let triggers = with_config(|c| c.triggers.clone());
     let mut subs: Vec<&Command> = cmd
         .get_subcommands()
         .filter(|sc| !sc.is_hide_set() && sc.get_name() != "help")
+        .filter(|sc| !is_trigger_subcommand(sc.get_name(), &triggers))
         .collect();
     subs.sort_by_key(|sc| sc.get_display_order());
     subs
 }
 
-/// Arguments the user should see: skip ones marked `hide(true)` and
-/// clap's auto-injected `--help` / `--version`. Sorted by
+/// Arguments the user should see: skip ones marked `hide(true)`,
+/// clap's auto-injected `--help` / `--version`, and any arg whose
+/// long or short form matches a trigger token. Sorted by
 /// `display_order`.
 fn visible_arguments(cmd: &Command) -> Vec<&Arg> {
+    let triggers = with_config(|c| c.triggers.clone());
     let mut args: Vec<&Arg> = cmd
         .get_arguments()
         .filter(|a| !a.is_hide_set())
         .filter(|a| !matches!(a.get_id().as_str(), "help" | "version"))
+        .filter(|a| !is_trigger_arg(a, &triggers))
         .collect();
     args.sort_by_key(|a| a.get_display_order());
     args
+}
+
+/// True when `name` matches a bare-name trigger token (one without
+/// leading dashes — those identify subcommands, not flags).
+fn is_trigger_subcommand(name: &str, triggers: &[String]) -> bool {
+    triggers
+        .iter()
+        .any(|t| !t.starts_with('-') && t == name)
+}
+
+/// True when `arg`'s long (`--name`) or short (`-c`) form matches a
+/// trigger token. Used to hide the trigger flag from the picker.
+fn is_trigger_arg(arg: &Arg, triggers: &[String]) -> bool {
+    let long_form = arg.get_long().map(|l| format!("--{l}"));
+    let short_form = arg.get_short().map(|c| format!("-{c}"));
+    triggers.iter().any(|t| {
+        long_form.as_deref() == Some(t) || short_form.as_deref() == Some(t)
+    })
 }
 
 /// Sentinel row prepended to the args multi-select so the user can
@@ -1139,6 +1240,51 @@ fn read_count(prompt: &str) -> Result<usize, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argv_trigger_detection_matches_default_set() {
+        let triggers = Config::default().triggers;
+        assert!(argv_has_trigger(&["myapp".into(), "interactive".into()], &triggers));
+        assert!(argv_has_trigger(&["myapp".into(), "--interactive".into()], &triggers));
+        assert!(argv_has_trigger(&["myapp".into(), "build".into(), "-i".into()], &triggers));
+        assert!(!argv_has_trigger(&["myapp".into(), "build".into()], &triggers));
+        // Substring matches don't fire — exact token only.
+        assert!(!argv_has_trigger(&["myapp".into(), "--interactive=foo".into()], &triggers));
+    }
+
+    #[test]
+    fn env_var_trigger_obeys_config_setting() {
+        let mut cfg = Config::default();
+        cfg.env_var = Some("CLAP_TUI_TEST_DETECT".to_string());
+        std::env::remove_var("CLAP_TUI_TEST_DETECT");
+        assert!(!env_says_yes(&cfg));
+        std::env::set_var("CLAP_TUI_TEST_DETECT", "1");
+        assert!(env_says_yes(&cfg));
+        std::env::set_var("CLAP_TUI_TEST_DETECT", "");
+        assert!(!env_says_yes(&cfg), "empty value disables");
+        cfg.env_var = None;
+        std::env::set_var("CLAP_TUI_TEST_DETECT", "1");
+        assert!(!env_says_yes(&cfg), "None env_var disables detection");
+        std::env::remove_var("CLAP_TUI_TEST_DETECT");
+    }
+
+    #[test]
+    fn is_trigger_subcommand_only_matches_bare_names() {
+        let triggers = vec!["interactive".into(), "--interactive".into(), "-i".into()];
+        assert!(is_trigger_subcommand("interactive", &triggers));
+        assert!(!is_trigger_subcommand("build", &triggers));
+        // `--interactive` and `-i` are flag tokens, not subcommand names.
+        assert!(!is_trigger_subcommand("--interactive", &triggers));
+    }
+
+    #[test]
+    fn is_trigger_arg_matches_long_or_short_form() {
+        let triggers = vec!["--interactive".into(), "-i".into()];
+        assert!(is_trigger_arg(&Arg::new("interactive").long("interactive"), &triggers));
+        assert!(is_trigger_arg(&Arg::new("interactive").short('i'), &triggers));
+        assert!(!is_trigger_arg(&Arg::new("input").long("input"), &triggers));
+        assert!(!is_trigger_arg(&Arg::new("a").short('a'), &triggers));
+    }
 
     #[test]
     fn arg_label_distinguishes_positional_and_named() {

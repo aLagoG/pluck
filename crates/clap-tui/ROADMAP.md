@@ -127,7 +127,7 @@ when shipping a feature so the diff shows the gap closing.
 
 | Item | Status | Notes |
 |---|---|---|
-| Configurable trigger | ✅ | `clap_tui::wants_interactive(argv)` detects `--interactive` / `-i`. |
+| Configurable trigger | ✅ | `clap_tui::parse::<Cli>()` is a one-line drop-in for `Cli::parse()` that auto-detects `interactive` / `--interactive` / `-i` argv tokens or the `CLAP_TUI` env var being set. Triggers are configurable via `Config::triggers` / `Config::env_var` and are filtered from the picker so selecting one wouldn't re-enter the picker. |
 | Re-edit loop | ✅ | `run_with_retry` re-enters the picker on parse rejection. |
 | History | ❌ | Persist last-chosen subcommand / args per program in `~/.cache/clap-tui/<program>.history`. |
 | Walker root | ✅ | `Config::walker_root` (also `walker_hidden`, `walker_follow`). |

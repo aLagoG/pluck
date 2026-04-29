@@ -7,6 +7,12 @@ is a runnable example showing how to integrate.
 ## Public API
 
 ```rust
+// One-line drop-in for `Cli::parse()`. Detects triggers, drops
+// into the picker if present, otherwise hands off to clap.
+pub fn parse<C: CommandFactory + FromArgMatches>() -> C;
+pub fn parse_with_config<C: CommandFactory + FromArgMatches>(config: Config) -> C;
+
+// Lower-level entry points if the caller wants to control dispatch.
 pub fn run(cmd: clap::Command) -> Result<Vec<String>, Error>;
 pub fn run_with_config(cmd: Command, config: Config) -> Result<Vec<String>, Error>;
 pub fn run_with_retry<F, T, E>(cmd: Command, config: Config, parser: F)
@@ -15,18 +21,29 @@ pub fn run_with_retry<F, T, E>(cmd: Command, config: Config, parser: F)
 pub fn wants_interactive<I, S>(argv: I) -> bool;
 
 pub struct Config {
-    walker_root: PathBuf,        // default `./`
-    walker_hidden: bool,         // default false
-    walker_follow: bool,         // default false
-    theme: fuzzy_tui::tui::Theme,           // default DARK
-    preview_window: PreviewWindow,          // default right:50%
+    walker_root: PathBuf,                 // default `./`
+    walker_hidden: bool,                  // default false
+    walker_follow: bool,                  // default false
+    theme: fuzzy_tui::tui::Theme,         // default DARK
+    preview_window: PreviewWindow,        // default right:50%
+    triggers: Vec<String>,                // default ["interactive", "--interactive", "-i"]
+    env_var: Option<String>,              // default Some("CLAP_TUI")
 }
 
 pub enum Error { Cancelled, Io(io::Error) }
 ```
 
-`run*` returns the assembled argv (program name first), ready for
-`Cli::parse_from` / `cmd.try_get_matches_from`.
+The typical integration is one line:
+
+```rust
+fn main() -> ExitCode {
+    dispatch(clap_tui::parse::<Cli>())
+}
+```
+
+Triggers (matching argv tokens or the env var being set) are also
+*hidden from the picker* — selecting `interactive` from the picker
+would just re-enter it, which makes no sense.
 
 ## Flow
 
@@ -94,9 +111,8 @@ fuzzy-tui's hot path.
 
 ## Demo
 
-`cargo run -p clap-tui --bin clap-tui-demo -- interactive`
-
-Subcommands `greet`, `add`, `list` exercise free-form, positional,
-`possible_values`, `Append`, `Count`, and `ValueHint::FilePath`.
-`--interactive` / `-i` anywhere in argv also drops into the picker
-(via `wants_interactive`).
+`cargo run -p clap-tui --bin clap-tui-demo -- interactive` — or
+`--interactive`, `-i`, or `CLAP_TUI=1`. The demo's `main` is one
+line: `dispatch(clap_tui::parse::<Cli>())`. Subcommands `greet`,
+`add`, `list` exercise free-form, positional, `possible_values`,
+`Append`, `Count`, and `ValueHint::FilePath`.
