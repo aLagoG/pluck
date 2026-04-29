@@ -121,6 +121,24 @@ pub fn run(cmd: Command) -> Result<Vec<String>, Error> {
     Ok(argv)
 }
 
+/// Sentinel row prepended to the args multi-select so the user can
+/// explicitly accept "no optional args" — fuzzy-tui's multi-select
+/// otherwise falls back to the cursor item when nothing is marked,
+/// which would force at least one selection.
+const NO_ARGS_SENTINEL: &str = "<none — skip optional args>";
+
+/// Default options shared by every picker we open. Centralised so a
+/// terminal that renders the per-rune red highlight subtly still has
+/// the reverse-highlighted cursor row to navigate by.
+fn picker_opts(prompt: &str, headers: Vec<String>) -> InteractiveOptions {
+    InteractiveOptions {
+        prompt: prompt.to_string(),
+        header_lines: headers,
+        highlight_line: true,
+        ..InteractiveOptions::default()
+    }
+}
+
 /// Show a fuzzy picker over `subs` and return the selected name.
 fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
     let inputs: Vec<String> = subs
@@ -131,11 +149,10 @@ fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
         })
         .collect();
 
-    let opts = InteractiveOptions {
-        prompt: "subcommand> ".to_string(),
-        header_lines: vec!["pick a subcommand (Esc cancels)".to_string()],
-        ..InteractiveOptions::default()
-    };
+    let opts = picker_opts(
+        "subcommand> ",
+        vec!["pick a subcommand (Esc cancels)".to_string()],
+    );
     let lines = match tui::run(inputs, opts)? {
         Outcome::Selected { lines, .. } => lines,
         Outcome::Cancelled { .. } => return Err(Error::Cancelled),
@@ -149,37 +166,46 @@ fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
 /// Returns the args to prompt, in the order they should be asked.
 fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
     // `name<TAB>[req]/[opt]<TAB>help` — three-column display so
-    // matching aligns and required args stand out.
-    let inputs: Vec<String> = args
-        .iter()
-        .map(|a| {
-            let tag = if a.is_required_set() { "[req]" } else { "[opt]" };
-            let help = a.get_help().map(|s| s.to_string()).unwrap_or_default();
-            format!("{}\t{}\t{}", arg_label(a), tag, help)
-        })
-        .collect();
+    // matching aligns and required args stand out. The sentinel row
+    // gives the user a way to accept "no optional args" (otherwise
+    // fuzzy-tui's multi-select returns the cursor item when nothing
+    // is marked, forcing a selection).
+    let mut inputs: Vec<String> = vec![NO_ARGS_SENTINEL.to_string()];
+    inputs.extend(args.iter().map(|a| {
+        let tag = if a.is_required_set() { "[req]" } else { "[opt]" };
+        let help = a.get_help().map(|s| s.to_string()).unwrap_or_default();
+        format!("{}\t{}\t{}", arg_label(a), tag, help)
+    }));
 
     let opts = InteractiveOptions {
-        prompt: "args> ".to_string(),
-        header_lines: vec![
-            "Tab to mark args you want to provide; Enter to accept.".to_string(),
-            "Required args are included even if not marked.".to_string(),
-        ],
         multi: true,
-        ..InteractiveOptions::default()
+        ..picker_opts(
+            "args> ",
+            vec![
+                "Tab to mark args you want to provide; Enter to accept.".to_string(),
+                "Required args are included even if not marked.".to_string(),
+                format!("Pick `{NO_ARGS_SENTINEL}` to skip all optional args."),
+            ],
+        )
     };
     let lines = match tui::run(inputs, opts)? {
         Outcome::Selected { lines, .. } => lines,
         Outcome::Cancelled { .. } => return Err(Error::Cancelled),
     };
 
-    // Extract the arg names from the marked lines. Required args that
-    // the user didn't mark get appended to the end so they're prompted
-    // last (after explicitly-chosen args).
-    let mut marked_labels: Vec<String> = lines
-        .into_iter()
-        .map(|l| l.split('\t').next().unwrap_or(&l).to_string())
-        .collect();
+    // If the sentinel is anywhere in the result, the user opted out
+    // of the multi-select; ignore everything else they may have marked
+    // and let only the auto-included required args through.
+    let user_marked: Vec<String> = if lines.iter().any(|l| l == NO_ARGS_SENTINEL) {
+        Vec::new()
+    } else {
+        lines
+            .into_iter()
+            .map(|l| l.split('\t').next().unwrap_or(&l).to_string())
+            .collect()
+    };
+
+    let mut marked_labels = user_marked;
     for a in args {
         let label = arg_label(a);
         if a.is_required_set() && !marked_labels.contains(&label) {
@@ -187,7 +213,6 @@ fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
         }
     }
 
-    // Map labels back to &Arg references, preserving the user's order.
     let mut out = Vec::with_capacity(marked_labels.len());
     for label in &marked_labels {
         if let Some(a) = args.iter().find(|a| arg_label(a) == *label) {
@@ -200,17 +225,17 @@ fn pick_args<'a>(args: &[&'a Arg]) -> Result<Vec<&'a Arg>, Error> {
 /// Prompt for one argument's value, returning the argv pieces to
 /// append. `None` means "user opted to skip this optional arg".
 fn prompt_for_arg(arg: &Arg) -> Result<Option<Vec<String>>, Error> {
-    let id = arg.get_id().as_str();
     let label = arg_label(arg);
 
     match arg.get_action() {
         ArgAction::SetTrue | ArgAction::SetFalse => {
             // Boolean flag — the user already opted in by marking it.
-            return Ok(Some(vec![format!("--{id}")]));
+            return Ok(Some(vec![arg_flag_form(arg)]));
         }
         ArgAction::Count => {
-            let n = read_count(&format!("how many --{id}? (e.g. 3 for -vvv)"))?;
-            return Ok(Some(std::iter::repeat(format!("--{id}")).take(n).collect()));
+            let flag = arg_flag_form(arg);
+            let n = read_count(&format!("how many {flag}? (e.g. 3 for -vvv)"))?;
+            return Ok(Some(std::iter::repeat(flag).take(n).collect()));
         }
         ArgAction::Append => {
             let mut out = Vec::new();
@@ -282,11 +307,10 @@ fn walker_for_hint(hint: ValueHint) -> Result<Option<Vec<String>>, Error> {
 /// `--name VALUE` (or `VALUE` for positional) argv slice.
 fn pick_value(arg: &Arg, values: Vec<String>) -> Result<Vec<String>, Error> {
     let label = arg_label(arg);
-    let opts = InteractiveOptions {
-        prompt: format!("{label}> "),
-        header_lines: vec![format!("pick a value for {label}")],
-        ..InteractiveOptions::default()
-    };
+    let opts = picker_opts(
+        &format!("{label}> "),
+        vec![format!("pick a value for {label}")],
+    );
     let lines = match tui::run(values, opts)? {
         Outcome::Selected { lines, .. } => lines,
         Outcome::Cancelled { .. } if !arg.is_required_set() => return Ok(Vec::new()),
@@ -296,13 +320,27 @@ fn pick_value(arg: &Arg, values: Vec<String>) -> Result<Vec<String>, Error> {
     Ok(arg_with_value(arg, v))
 }
 
-/// Build the `["--name", "VALUE"]` (or `["VALUE"]` for positional)
-/// argv slice for one argument.
+/// Build the `["--long", "VALUE"]`, `["-X", "VALUE"]`, or `["VALUE"]`
+/// (positional) argv slice for one argument.
 fn arg_with_value(arg: &Arg, value: String) -> Vec<String> {
     if arg.is_positional() {
         vec![value]
     } else {
-        vec![format!("--{}", arg.get_id().as_str()), value]
+        vec![arg_flag_form(arg), value]
+    }
+}
+
+/// Render an argument's *flag* form: prefer `--long`, fall back to
+/// `-X`. Only valid for non-positional args; clap guarantees one of
+/// the two exists.
+fn arg_flag_form(arg: &Arg) -> String {
+    if let Some(long) = arg.get_long() {
+        format!("--{long}")
+    } else if let Some(short) = arg.get_short() {
+        format!("-{short}")
+    } else {
+        // Defensive — shouldn't reach here for a non-positional arg.
+        format!("--{}", arg.get_id())
     }
 }
 
@@ -310,7 +348,7 @@ fn arg_label(arg: &Arg) -> String {
     if arg.is_positional() {
         format!("<{}>", arg.get_id())
     } else {
-        format!("--{}", arg.get_id())
+        arg_flag_form(arg)
     }
 }
 
@@ -395,6 +433,23 @@ mod tests {
             arg_with_value(&named, "release".into()),
             vec!["--profile".to_string(), "release".to_string()]
         );
+    }
+
+    #[test]
+    fn arg_flag_form_falls_back_to_short() {
+        // A `verbose: u8` Count arg with `short = 'v'` and no long.
+        let short_only = Arg::new("verbose").short('v').action(ArgAction::Count);
+        assert_eq!(arg_flag_form(&short_only), "-v");
+
+        // Long takes precedence when both exist.
+        let both = Arg::new("verbose").short('v').long("verbose");
+        assert_eq!(arg_flag_form(&both), "--verbose");
+    }
+
+    #[test]
+    fn arg_label_uses_short_when_no_long() {
+        let short_only = Arg::new("verbose").short('v');
+        assert_eq!(arg_label(&short_only), "-v");
     }
 
     #[test]
