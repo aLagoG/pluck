@@ -553,7 +553,7 @@ fn picker_opts(prompt: &str, headers: Vec<String>) -> InteractiveOptions {
 /// `--help` text is pre-rendered for every subcommand and exposed
 /// through the preview pane so the user can read it as they navigate.
 fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
-    let inputs: Vec<String> = subs
+    let rows: Vec<Vec<String>> = subs
         .iter()
         .map(|sc| {
             let about = sc.get_about().map(|s| s.to_string()).unwrap_or_default();
@@ -563,9 +563,10 @@ fn pick_subcommand(subs: &[&Command]) -> Result<String, Error> {
             } else {
                 format!("{} ({})", sc.get_name(), aliases.join(", "))
             };
-            format!("{display}\t{about}")
+            vec![display, about]
         })
         .collect();
+    let inputs = align_columns(rows);
 
     // Pre-render `--help` for every subcommand once — the closure
     // then becomes a hashmap lookup. The previous implementation
@@ -613,6 +614,61 @@ fn canonical_label(line: &str) -> String {
         .to_string()
 }
 
+/// Cap on per-column padding width. Without it, a single 200-char
+/// outlier in column 0 would push every other row's column 1 off
+/// the right edge of the terminal.
+const ALIGN_MAX_COL_WIDTH: usize = 40;
+
+/// Render one picker row per column tuple, padding each non-final
+/// column to its rune-width across all rows so the columns line up
+/// in the picker. Last column isn't padded (no row to its right).
+/// All rows must have the same column count; mismatched rows get
+/// passed through verbatim as a fallback.
+fn align_columns(rows: Vec<Vec<String>>) -> Vec<String> {
+    let n_cols = match rows.first() {
+        Some(r) => r.len(),
+        None => return Vec::new(),
+    };
+    if n_cols == 0 || !rows.iter().all(|r| r.len() == n_cols) {
+        return rows.into_iter().map(|r| r.join("  ")).collect();
+    }
+    if n_cols == 1 {
+        return rows.into_iter().flatten().collect();
+    }
+    // Compute the rune-width target per column (excluding the last,
+    // which doesn't need a fixed width). Cap at ALIGN_MAX_COL_WIDTH
+    // so one outlier doesn't push other columns off-screen — rows
+    // longer than the cap still keep their content, they just lose
+    // alignment on that one row.
+    let mut widths = vec![0usize; n_cols - 1];
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate().take(n_cols - 1) {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    for w in &mut widths {
+        *w = (*w).min(ALIGN_MAX_COL_WIDTH);
+    }
+    rows.into_iter()
+        .map(|row| {
+            let mut out = String::new();
+            for (i, cell) in row.iter().enumerate() {
+                out.push_str(cell);
+                if i < n_cols - 1 {
+                    let cell_w = cell.chars().count();
+                    let target = widths[i] + 2;
+                    if cell_w < target {
+                        out.extend(std::iter::repeat(' ').take(target - cell_w));
+                    } else {
+                        out.push_str("  ");
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 /// One row in the args multi-select. Either a regular arg, or a
 /// required-single ArgGroup that resolves to one of its members
 /// after the user picks the row.
@@ -647,7 +703,9 @@ impl<'a> PickerEntry<'a> {
         }
     }
 
-    fn display_row(&self) -> String {
+    /// Build the per-column cells for this entry. Caller passes the
+    /// full set of rows through `align_columns` for tabular display.
+    fn display_columns(&self) -> Vec<String> {
         match self {
             PickerEntry::Arg(a) => {
                 let tag = if a.is_required_set() { "[req]" } else { "[opt]" };
@@ -666,16 +724,16 @@ impl<'a> PickerEntry<'a> {
                     alias_strs.extend(short_aliases.iter().map(|c| format!("-{c}")));
                     display = format!("{display} ({})", alias_strs.join(", "));
                 }
-                format!("{display}\t{tag}\t{help}")
+                vec![display, tag.to_string(), help]
             }
             PickerEntry::Group(g) => {
                 let tag = if g.required {
-                    "[req-pick-one]"
+                    "[req-pick-one]".to_string()
                 } else {
-                    "[opt-pick-one]"
+                    "[opt-pick-one]".to_string()
                 };
                 let names: Vec<String> = g.members.iter().map(|a| arg_label(a)).collect();
-                format!("{}\t{}\tone of: {}", g.label, tag, names.join(", "))
+                vec![g.label.clone(), tag, format!("one of: {}", names.join(", "))]
             }
         }
     }
@@ -689,8 +747,13 @@ fn pick_args<'a>(
     cmd: &Command,
     entries: &[PickerEntry<'a>],
 ) -> Result<Vec<&'a Arg>, Error> {
+    // Build column tuples per entry then align them in a single
+    // pass so the `[req]/[opt]` tag and help columns line up across
+    // rows. The sentinel is prepended *after* alignment — it's a
+    // single-line full-width row, not a tabular entry.
+    let aligned = align_columns(entries.iter().map(|e| e.display_columns()).collect());
     let mut inputs: Vec<String> = vec![NO_ARGS_SENTINEL.to_string()];
-    inputs.extend(entries.iter().map(|e| e.display_row()));
+    inputs.extend(aligned);
 
     let opts = InteractiveOptions {
         multi: true,
@@ -1240,6 +1303,47 @@ fn read_count(prompt: &str) -> Result<usize, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn align_columns_pads_to_max_per_column() {
+        let rows = vec![
+            vec!["a".into(), "X".into(), "first".into()],
+            vec!["abcde".into(), "Y".into(), "second".into()],
+            vec!["abc".into(), "ZZZ".into(), "third".into()],
+        ];
+        let out = align_columns(rows);
+        // Col 0 max width = 5 ("abcde") → padded target = 7.
+        // Col 1 max width = 3 ("ZZZ") → padded target = 5.
+        // Last column is unpadded.
+        assert_eq!(out[0], "a      X    first");
+        assert_eq!(out[1], "abcde  Y    second");
+        assert_eq!(out[2], "abc    ZZZ  third");
+    }
+
+    #[test]
+    fn align_columns_handles_one_column_and_empty() {
+        assert_eq!(align_columns(Vec::<Vec<String>>::new()), Vec::<String>::new());
+        let one_col = vec![vec!["alpha".into()], vec!["beta".into()]];
+        assert_eq!(align_columns(one_col), vec!["alpha".to_string(), "beta".into()]);
+    }
+
+    #[test]
+    fn align_columns_caps_outlier_to_avoid_pushing_off_screen() {
+        // 200-char column-0 cell should not force every other row's
+        // column 1 to start at column 200.
+        let outlier: String = "x".repeat(200);
+        let rows = vec![
+            vec![outlier.clone(), "tag".into(), "help".into()],
+            vec!["short".into(), "tag2".into(), "help2".into()],
+        ];
+        let out = align_columns(rows);
+        // Outlier row keeps its content + 2-space gap (alignment lost
+        // for that row by design).
+        assert!(out[0].starts_with(&outlier));
+        assert!(out[0].contains("  tag"));
+        // Other rows pad to ALIGN_MAX_COL_WIDTH (40), not 200.
+        assert_eq!(out[1].len(), 40 + 2 + 4 + 2 + 5);
+    }
 
     #[test]
     fn argv_trigger_detection_matches_default_set() {
