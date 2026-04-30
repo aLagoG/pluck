@@ -1,0 +1,64 @@
+# pluck-click — context
+
+Python equivalent of `pluck-clap`: drops a fuzzy-finding TUI in
+front of any [Click](https://click.palletsprojects.com/) CLI.
+Sister crate to `pluck-py` — same PyO3 + maturin shape,
+different surface.
+
+**Status: v1 shipped** — phases 1–10 plus most of phase 9. Phase
+11 (history, augment-decorator) still ❌. See `ROADMAP.md` for the
+full status matrix.
+
+## Layout
+
+* `Cargo.toml` — `crate-type = ["cdylib"]`, deps on `pyo3 0.22`
+  + `pluck-tui` (lib).
+* `src/lib.rs` — PyO3 module `pluck_click_native`. Currently empty
+  (phase 1 will populate with `Picker`, `walk_files`, etc.).
+* `pyproject.toml` — maturin backend, `module-name =
+  "pluck_click.pluck_click_native"`, bundles the pure-Python sources
+  via `python-source = "python"`.
+* `python/pluck_click/__init__.py` — public Python surface (stub).
+* `ROADMAP.md` — Click feature inventory, mapping vs `pluck-clap`,
+  and implementation phases (1 through 11).
+* `README.md` — quickstart for end users (intended UX).
+
+## Architecture intent
+
+```
+Python user code
+  └─ import pluck_click ; pluck_click.run(cli)
+       └─ pluck_click (Python: Click introspection + picker orchestration)
+            └─ pluck_click_native (PyO3 cdylib — picker engine bindings)
+                 └─ pluck-tui (Rust lib: tui::run, walk_files)
+```
+
+Same pattern as `pluck-py`: cdylib for the heavy lifting,
+pure-Python for the framework-specific glue.
+
+## Manual verification
+
+No pytest harness yet (out of scope for v1, like pluck-clap). To
+sanity-check after a change:
+
+```
+cd crates/pluck-click
+PATH="$HOME/Library/Python/3.9/bin:$PATH" maturin build --release
+python3 -m venv /tmp/clicktui-test
+PYTHONPATH=$HOME/Library/Python/3.9/lib/python/site-packages \
+    /tmp/clicktui-test/bin/pip install --no-deps --force-reinstall \
+    target/wheels/pluck_click-0.1.0-*.whl
+PYTHONPATH=$HOME/Library/Python/3.9/lib/python/site-packages \
+    /tmp/clicktui-test/bin/python examples/demo.py greet --name=World
+```
+
+Or just run the demo with the trigger to drop into the picker.
+
+## Pre-commit
+
+Per the workspace rule: `cargo test -p pluck-click`. Skip benches
+and `bench/e2e.sh` — this crate doesn't touch the matcher or
+pluck-tui's hot path; it's just a binding layer.
+
+Not in `default-members` (requires the python toolchain). Build
+explicitly via `cargo build -p pluck-click` or `maturin develop`.

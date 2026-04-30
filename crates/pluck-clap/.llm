@@ -1,0 +1,119 @@
+# pluck-clap — context
+
+Drops a fuzzy-finding TUI in front of any clap-based CLI. Hybrid
+lib+bin: the library exposes `run` etc.; the binary (`pluck-clap-demo`)
+is a runnable example showing how to integrate.
+
+## Public API
+
+```rust
+// One-line drop-in for `Cli::parse()`. Detects triggers, drops
+// into the picker if present, otherwise hands off to clap.
+pub fn parse<C: CommandFactory + FromArgMatches>() -> C;
+pub fn parse_with_config<C: CommandFactory + FromArgMatches>(config: Config) -> C;
+
+// Lower-level entry points if the caller wants to control dispatch.
+pub fn run(cmd: clap::Command) -> Result<Vec<String>, Error>;
+pub fn run_with_config(cmd: Command, config: Config) -> Result<Vec<String>, Error>;
+pub fn run_with_retry<F, T, E>(cmd: Command, config: Config, parser: F)
+    -> Result<T, Error>
+    where F: Fn(Vec<String>) -> Result<T, E>, E: Display;
+pub fn wants_interactive<I, S>(argv: I) -> bool;
+
+pub struct Config {
+    walker_root: PathBuf,                 // default `./`
+    walker_hidden: bool,                  // default false
+    walker_follow: bool,                  // default false
+    theme: pluck_tui::tui::Theme,         // default DARK
+    preview_window: PreviewWindow,        // default right:50%
+    triggers: Vec<String>,                // default ["interactive", "--interactive", "-i"]
+    env_var: Option<String>,              // default Some("CLAP_TUI")
+    confirm_before_run: bool,             // default true — show preview + y/N
+}
+
+pub enum Error { Cancelled, Io(io::Error) }
+```
+
+The typical integration is one line:
+
+```rust
+fn main() -> ExitCode {
+    dispatch(pluck_clap::parse::<Cli>())
+}
+```
+
+Triggers (matching argv tokens or the env var being set) are also
+*hidden from the picker* — selecting `interactive` from the picker
+would just re-enter it, which makes no sense.
+
+## Flow
+
+1. Recursive subcommand picker (single-select, fuzzy). Preview pane
+   shows `cmd.find_subcommand(name).render_help().to_string()` for
+   the cursor item via `pluck_tui::tui::PreviewProvider`.
+2. Args multi-select on the leaf command. Aliases folded into
+   matchable text. Required args auto-include; required-single
+   `ArgGroup`s collapse into a single picker entry that drives a
+   nested single-select. `<none — skip optional args>` sentinel row
+   lets the user accept "no args" explicitly.
+3. Per-arg value prompts. Path-typed arguments (`ValueHint::*Path`)
+   pop the file walker; `CommandName` walks `$PATH`; `Username` reads
+   `/etc/passwd`; `Hostname` reads `/etc/hosts` + `~/.ssh/known_hosts`;
+   `possible_values` get a fuzzy single-select; everything else gets
+   the minimal crossterm line editor on `/dev/tty`.
+
+## Cancel-back navigation
+
+Each `Esc` pops one level:
+- value prompt → re-show args picker (don't lose subcommand selection)
+- args picker → parent subcommand picker
+- non-root subcommand picker → grandparent
+- root → return `Error::Cancelled`
+
+`Ctrl-C` aborts immediately (it's how pluck-tui surfaces it).
+
+`run_inner` is a path-based traversal (`Vec<Command>` mirroring
+`Vec<String>` argv). `args_loop` handles re-entry on value cancel.
+Don't simplify back to a linear walk — you'd lose cancel-back.
+
+## Per-call config
+
+Plumbed via `thread_local! ACTIVE_CONFIG`. `picker_opts`,
+`walker_for_hint` etc. read from it. `run_with_config` sets it on
+entry and resets to `Config::default()` on exit (even on error). If
+you add more user-tunable knobs, extend `Config` and read via
+`with_config(|c| …)` rather than threading through every signature.
+
+## ROADMAP.md
+
+Tracks coverage vs clap's introspection surface (currently ~90 %).
+Two big items still ❌ with full plans:
+- **History persistence** — JSONL at `~/.cache/pluck-clap/<program>.history`,
+  default-off privacy posture, denylist on arg ids.
+- **`derive(Interactive)` proc-macro** — needs runtime `ArgConfig`
+  per-arg overrides first (`Config::per_arg: HashMap<…>`), then a new
+  `pluck-clap-derive` crate gated behind a `derive` feature.
+
+Both have full file-touched / test-plan / risk sections in the
+roadmap; pick them up cleanly without re-scoping.
+
+## Tests
+
+17 unit tests + 4 doc-tests. All pure-helper coverage (label/flag
+formatting, hidden filtering, group enumeration, env hint wiring).
+Picker-driving paths are untested — they need PTY mocking we don't
+have. Run with `cargo test -p pluck-clap`.
+
+## Pre-commit (this crate)
+
+Per the workspace rule: only `cargo test -p pluck-clap`. **Skip**
+benches and `bench/e2e.sh` — pluck-clap doesn't touch the matcher or
+pluck-tui's hot path.
+
+## Demo
+
+`cargo run -p pluck-clap --bin pluck-clap-demo -- interactive` — or
+`--interactive`, `-i`, or `CLAP_TUI=1`. The demo's `main` is one
+line: `dispatch(pluck_clap::parse::<Cli>())`. Subcommands `greet`,
+`add`, `list` exercise free-form, positional, `possible_values`,
+`Append`, `Count`, and `ValueHint::FilePath`.

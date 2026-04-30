@@ -1,0 +1,21 @@
+[package]
+name = "pluck-clap"
+description = "Drop a fuzzy-finding TUI in front of any clap-based CLI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pluck_clap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pluck-clap-demo"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+crossterm = { workspace = true }
+pluck-tui = { path = "../pluck-tui" }

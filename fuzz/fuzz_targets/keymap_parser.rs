@@ -10,7 +10,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use fuzzy_tui::keymap::{parse_action, parse_bind_spec, parse_key};
+use pluck_tui::keymap::{parse_action, parse_bind_spec, parse_key};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(s) = std::str::from_utf8(data) {

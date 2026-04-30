@@ -1,0 +1,43 @@
+# PEP 517 build config for the `pluck-py` extension.
+#
+# Local development:
+#
+#   pip install maturin
+#   cd crates/pluck-py
+#   maturin develop --release
+#   python -c "import pluck_py as p; print(p.Matcher('foo').match_str('foobar'))"
+#
+# Building a wheel for distribution:
+#
+#   maturin build --release            # produces target/wheels/*.whl
+#   pip install target/wheels/*.whl
+
+[build-system]
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pluck-py"
+description = "Python bindings for pluck-core — a fuzzy/fzf-compatible scorer."
+requires-python = ">=3.8"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Andres de Lago" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Text Processing :: Filters",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/delagoandres/fuzzy_tui"
+
+[tool.maturin]
+# `module-name` matches the `#[pymodule] fn pluck_py` symbol in
+# src/lib.rs, so `import pluck_py` works after install.
+module-name = "pluck_py"
+features = ["pyo3/extension-module"]
+manifest-path = "Cargo.toml"

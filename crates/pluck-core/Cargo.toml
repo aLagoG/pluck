@@ -1,0 +1,31 @@
+[package]
+name = "pluck-core"
+description = "Reusable fuzzy matching primitives — port of junegunn/fzf's algorithm."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pluck_core"
+
+[dependencies]
+memchr = { workspace = true }
+rayon = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "index_byte_two"
+harness = false
+
+[[bench]]
+name = "pattern_cache"
+harness = false
+
+[[bench]]
+name = "scan"
+harness = false

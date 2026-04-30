@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bench/e2e.sh — end-to-end wall-time bench for fuzzy-tui's --filter
+# bench/e2e.sh — end-to-end wall-time bench for pluck's --filter
 # path. Times the full pipeline (process startup, stdin read, query
 # parse, scan, sort, output) so it catches regressions criterion's
 # matcher-only `scan` bench misses.
@@ -22,9 +22,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OURS="$ROOT/target/release/fuzzy-tui"
+OURS="$ROOT/target/release/pluck"
 LINES="${BENCH_LINES:-100000}"
-CORPUS="/tmp/fuzzy-tui-bench-corpus-${LINES}.txt"
+CORPUS="/tmp/pluck-bench-corpus-${LINES}.txt"
 RUNS="${BENCH_RUNS:-3}"
 
 mode=print
@@ -38,7 +38,7 @@ esac
 
 # 1. Build release binary if missing or stale.
 echo "==> building release binary" >&2
-( cd "$ROOT" && cargo build --release --bin fuzzy-tui >&2 )
+( cd "$ROOT" && cargo build --release --bin pluck >&2 )
 
 # 2. Generate the deterministic corpus if not already present at the
 #    requested size.
@@ -84,13 +84,13 @@ trap 'rm -f "$TMP"' EXIT
 
 # Header.
 {
-    echo "# fuzzy-tui --filter end-to-end wall time"
+    echo "# pluck --filter end-to-end wall time"
     echo "# corpus: $LINES lines, deterministic (seed 0)"
     echo "# best of $RUNS runs"
     if [ "$HAS_FZF" = 1 ]; then
         echo "# vs fzf $(fzf --version)"
     else
-        echo "# (fzf not installed — only fuzzy-tui timings shown)"
+        echo "# (fzf not installed — only pluck timings shown)"
     fi
     echo
     if [ "$HAS_FZF" = 1 ]; then

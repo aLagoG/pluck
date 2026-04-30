@@ -1,6 +1,6 @@
 # Roadmap — gaps vs upstream fzf
 
-What `junegunn/fzf` (we track v0.72.0 in `fzf-0.72.0/`) has that this
+What `junegunn/fzf` (we track an upstream checkout in `fzf/`) has that this
 port still doesn't. Update this file when shipping a feature so the
 commit history shows the gap closing.
 
@@ -14,7 +14,7 @@ commit history shows the gap closing.
 | Area | Feature | Scope | Notes |
 |---|---|---|---|
 | Cross-platform | Windows support | L | We use `/dev/tty` and POSIX patterns. crossterm runs on Windows but the file-handle code needs a `cfg(windows)` branch. |
-| Niche | `--listen PORT` HTTP control server | M | Lets editors POST queries / commands to a running fuzzy-tui. |
+| Niche | `--listen PORT` HTTP control server | M | Lets editors POST queries / commands to a running pluck-tui. |
 | Perf | Profiling flags | S | fzf has Go-pprof-backed `--profile-cpu` / `--profile-mem`. Doesn't translate cleanly to Rust — users can use `cargo flamegraph` against the binary instead. |
 
 ## Performance status
@@ -54,7 +54,7 @@ cache shape.
 - **Cross-platform:** Windows support is the single remaining
   architectural gap.
 - **Editor integrations:** `--listen` would unlock vim / emacs / vscode
-  pickers that drive fuzzy-tui externally — niche but high ceiling.
+  pickers that drive pluck-tui externally — niche but high ceiling.
 
 Everything else from the original gap list has shipped.
 
@@ -63,7 +63,7 @@ Everything else from the original gap list has shipped.
 Issues surfaced during the codebase review that are real but not
 worth blocking on. Pick them up when convenient.
 
-- **Per-thread `Slab` never shrinks** (`crates/fuzzy-matcher/src/matcher.rs`,
+- **Per-thread `Slab` never shrinks** (`crates/pluck-core/src/matcher.rs`,
   `slab.rs`). The `THREAD_SLAB` `thread_local!` only resizes upward
   in `ensure_v2`. One outsized line on a long-lived rayon worker
   pool keeps multi-MB buffers resident on every worker forever.
@@ -73,7 +73,7 @@ worth blocking on. Pick them up when convenient.
   working set. Needs measurement to pick the cap.
 
 - **`u16` truncation in `chars::trim_length` and `tiebreak::sort_key`**
-  (`crates/fuzzy-matcher/src/chars.rs:217`, `tiebreak.rs`). `(N as
+  (`crates/pluck-core/src/chars.rs:217`, `tiebreak.rs`). `(N as
   usize - …) as u16` silently wraps when the trimmed line exceeds
   65 535 chars (huge log records, JSON blobs). Cached value drives
   tiebreaks → produces nonsense ordering. Fix: return `usize` from
@@ -82,7 +82,7 @@ worth blocking on. Pick them up when convenient.
   so worth a dedicated bench check.
 
 - **`read_command_lines` / `read_command_bytes` slurp entire stdout
-  into RAM** (`crates/fuzzy-tui/src/input.rs:80-101`). `--cmd 'find /'`
+  into RAM** (`crates/pluck-tui/src/input.rs:80-101`). `--cmd 'find /'`
   with `--sync` / `--filter` / `--tac` will OOM on large filesystems.
   The naive fix (`spawn` + `read_to_end` instead of `output()`)
   doesn't help in practice — both block on the same syscall and are

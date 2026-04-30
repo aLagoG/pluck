@@ -1,0 +1,22 @@
+[package]
+name = "pluck-click"
+description = "Drop a fuzzy-finding TUI in front of any Click CLI (Python bindings via PyO3)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+# `pluck_click_native` is the cdylib Python imports; the user-facing
+# `pluck_click` Python module wraps it (lives in `python/pluck_click/`).
+name = "pluck_click_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pluck-tui = { path = "../pluck-tui" }
+pluck-core = { workspace = true }
+pyo3 = { workspace = true }
+
+[build-dependencies]
+pyo3-build-config = "0.22"

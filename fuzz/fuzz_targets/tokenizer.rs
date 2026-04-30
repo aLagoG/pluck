@@ -10,7 +10,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use fuzzy_matcher::{parse_range, parse_ranges, select_fields, tokenize, Delimiter};
+use pluck_core::{parse_range, parse_ranges, select_fields, tokenize, Delimiter};
 
 fuzz_target!(|data: &[u8]| {
     // Split on the first NUL: bytes before become the range spec,

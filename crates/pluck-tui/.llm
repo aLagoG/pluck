@@ -1,0 +1,89 @@
+# pluck-tui — context
+
+The `pluck-tui` CLI plus the library other crates pull in to drive the
+TUI themselves. **Hybrid lib+bin**: `src/lib.rs` re-exports the parser
+modules so external consumers (fuzz harnesses, integration tests,
+pluck-clap) can reach them without re-spawning the binary; the binary
+imports those same modules via `use pluck_tui::*`.
+
+## Module map
+
+| Module | What |
+|---|---|
+| `ansi` | `Decorated::parse` — splits SGR escapes from visible text via `memchr` jump pattern. **Don't** assume `esc + 2` is a char boundary — the lone-ESC arm uses `chars().next().len_utf8()` for that reason. |
+| `input` | All input ingest: `read_input_buffer`, `read_input_lines`, `walk_files`, `WalkerOpts`, `parse_walker_flags`, `spawn_streaming_reader`. |
+| `keymap` | `--bind` parser. `Key`, `KeyAction`, `parse_key`, `parse_action`, `parse_bind_spec`, `format_key`. |
+| `shell_scripts` | Embedded BASH/ZSH/FISH key-bindings + completion scripts; `print_shell_script`. |
+| `tmux` | `--tmux` popup relaunch via `tmux display-popup -E`. Uses temp files for stdin/stdout (popup can't inherit pipes). |
+| `tui` | The render loop. Sub-modules: `theme` (palette + presets), `geom` (Insets, BorderStyle, PreviewWindow, layout split), `io_helpers` (RawGuard/MouseGuard/TitleGuard RAII, `suspend_to_shell` for Ctrl-Z). |
+
+## Public API surface (for pluck-clap & other consumers)
+
+```rust
+use pluck_tui::tui::{
+    InteractiveOptions, Outcome, PreviewProvider, PreviewWindow,
+    Theme, BorderStyle, InfoMode, Insets, run,
+};
+use pluck_tui::input::{walk_files, WalkerOpts};
+```
+
+`tui::run(inputs, opts) -> io::Result<Outcome>` is the entry point.
+`PreviewProvider = Arc<dyn Fn(&str) -> String + Send + Sync>` is an
+in-process preview hook used by pluck-clap to render `--help` text without
+spawning a shell.
+
+## Performance invariants — DON'T break
+
+- The render loop *always* requests match positions (`with_pos = true`
+  in `State::new`) so per-rune highlighting works. Callers can't turn
+  this off; see `tui.rs:589`.
+- The async preview path keeps a worker thread per cursor item; killing
+  the prior child on cursor move is essential to bound CPU.
+- `InteractiveOptions::preview_provider` (sync) takes precedence over
+  `preview_cmd` (async shell). Don't enable both expecting compose.
+- `match write_with_positions` short-circuits when there are no
+  positions and no decorations — keeps the no-highlight path fast.
+- The ANSI decoder's `memchr` jump pattern is benched at 1.43 GiB/s
+  (88 % faster than equivalent regex). See `benches/ansi_parse.rs`.
+- Top-K heap caps `HIT_CAP=5000`. Don't lift this without measuring.
+
+## Tests
+
+- 30 unit tests in `src/lib.rs` modules.
+- 11 integration tests in `tests/integration.rs` driving the binary
+  via `assert_cmd`. These spawn the compiled `pluck-tui` ~50 ms each;
+  cargo runs them in parallel by default.
+- 3 cli-arg-parser tests in `src/main.rs#cli_tests`.
+
+Run with `cargo test -p pluck-tui`.
+
+## Benches
+
+- `benches/ansi_parse.rs` — guards the memchr ANSI decoder
+  (1.43 GiB/s, won't let regex-equivalent get faster). Run with
+  `cargo bench -p pluck-tui --bench ansi_parse`.
+- `benches/render.rs` — guards the render hot path across plain /
+  tabular / unicode / ansi / no-query / highlight-line shapes. Needs
+  the `bench` feature (auto-enabled via `required-features` so
+  `cargo bench -p pluck-tui --bench render` Just Works).
+
+## Pre-commit (this crate)
+
+Per the workspace rule: `cargo test -p pluck-tui`. Plus `cargo bench
+-p pluck-tui --bench ansi_parse` and `bash bench/e2e.sh --diff
+bench/baseline-100k.txt` whenever the change touches anything in `src/`
+that could affect the hot path. UI-only changes (e.g. theme tweaks) can
+skip the benches.
+
+## Gotchas
+
+- The `lib.rs` module exports (`pub mod ansi; pub mod keymap; …`) are
+  required so the `pluck-tui` *binary* can `use pluck_tui::ansi`. They
+  look like over-exposure but they're load-bearing — don't trim them.
+- `crates/pluck-tui/src/main.rs` and `lib.rs` share modules; the binary
+  pulls them in via `use pluck_tui::*`, *not* via `mod ansi;`. Trying
+  to make main own its own copies will create duplicate types.
+- `tui.rs` is large (~1800 lines). Don't split for its own sake — the
+  State + render coupling makes naive splits worse. The current sub-
+  modules (`theme`, `geom`, `io_helpers`) carry the pure pieces; the
+  rest stays together intentionally.

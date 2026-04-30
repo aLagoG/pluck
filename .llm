@@ -1,27 +1,30 @@
-# fuzzy_tui — workspace context
+# pluck — workspace context
 
-A Rust port of `junegunn/fzf` (Go) plus adjacent crates. The fzf v0.72.0
-checkout in `fzf-0.72.0/` is the reference implementation we mirror.
+A Rust port of `junegunn/fzf` (Go) plus adjacent crates. The fzf
+checkout in `fzf/` is the reference implementation we mirror.
 
 ## Layout
 
 ```
 crates/
-  fuzzy-matcher/      library — the matching algorithm (V1, V2, exact, prefix, …)
-  fuzzy-tui/          hybrid lib+bin — the CLI ("fuzzy-tui") + its TUI library
-  fuzzy-matcher-py/   PyO3 cdylib — Python bindings to fuzzy-matcher
-  clap-tui/           hybrid lib+bin — drop a fuzzy TUI in front of any clap CLI
-fuzz/                 cargo-fuzz harnesses (outside workspace; requires nightly)
-bench/                e2e bench scripts + committed baseline
-fzf-0.72.0/           upstream reference (read-only)
+  pluck-core/    library — the matching algorithm (V1, V2, exact, prefix, …)
+  pluck-tui/    library — render loop, ANSI decoder, key map, walker, tmux popup
+  pluck/        binary — the `pluck` fzf-clone CLI (uses pluck-tui + pluck-clap)
+  pluck-clap/   library + demo bin — drop a fuzzy TUI in front of any clap CLI
+  pluck-py/     PyO3 cdylib — Python bindings to pluck-core
+  pluck-click/  PyO3 cdylib + Python wrapper — pluck-clap equivalent for Click CLIs
+fuzz/           cargo-fuzz harnesses (outside workspace; requires nightly)
+bench/          e2e bench scripts + committed baseline
+fzf/            upstream reference (read-only)
 ```
 
-`workspace.default-members` covers `fuzzy-matcher`, `fuzzy-tui`, `clap-tui`.
-The python crate and the `fuzz/` dir are deliberately excluded.
+`workspace.default-members` covers `pluck-core`, `pluck-tui`, `pluck`,
+`pluck-clap`. The python crates (`pluck-py`, `pluck-click`) and the
+`fuzz/` dir are deliberately excluded.
 
 ## Performance posture
 
-`fuzzy-tui` beats `fzf 0.67` by **13–40 %** across `--filter` scenarios on
+`pluck` beats `fzf 0.67` by **13–40 %** across `--filter` scenarios on
 a 1M-line corpus. See `ROADMAP.md` for the table. **Do not regress these
 numbers**; the wins came from many incremental optimisations (memchr ANSI
 decode, top-K heap, zero-copy ingest, borrowed `Chars`, ASCII fast-path
@@ -37,8 +40,8 @@ the whole workspace. Concretely:
    relevant to the change. Skip benches when the change is test-only or
    doc-only inside that crate.
 3. `bash bench/e2e.sh --diff bench/baseline-100k.txt` ONLY when the
-   change touches the matcher or `fuzzy-tui`'s hot path. Skip for
-   changes inside `crates/clap-tui`, `crates/fuzzy-matcher-py`, `fuzz/`,
+   change touches the matcher or `pluck-tui`'s hot path. Skip for
+   changes inside `crates/pluck-clap`, `crates/pluck-py`, `fuzz/`,
    `bench/`, docs, or test-only files.
 
 If a perf regression appears, investigate before committing — don't just
@@ -64,11 +67,11 @@ sub-30 ms scenarios can flip ratios without a real perf change.
 | Goal | Command |
 |---|---|
 | Build everything in default-members | `cargo build` |
-| Build the python bindings | `cargo build -p fuzzy-matcher-py` |
+| Build the python bindings | `cargo build -p pluck-py` |
 | Run all default-member tests | `cargo test --workspace` |
 | Run one crate's tests | `cargo test -p <crate>` |
-| ANSI decoder bench (fuzzy-tui) | `cargo bench -p fuzzy-tui --bench ansi_parse` |
-| Matcher benches | `cargo bench -p fuzzy-matcher` |
+| ANSI decoder bench (pluck-tui) | `cargo bench -p pluck-tui --bench ansi_parse` |
+| Matcher benches | `cargo bench -p pluck-core` |
 | End-to-end vs fzf | `bash bench/e2e.sh` |
 | Coverage (text) | `bash bench/coverage.sh` |
 | Run a fuzz target | `cd fuzz && cargo +nightly fuzz run pattern_parser` |

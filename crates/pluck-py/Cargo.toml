@@ -1,0 +1,19 @@
+[package]
+name = "pluck-py"
+description = "Python bindings for the pluck-core fuzzy matcher (PyO3)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pluck_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+pluck-core = { workspace = true }
+pyo3 = { workspace = true }
+
+[build-dependencies]
+pyo3-build-config = "0.22"

@@ -10,7 +10,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use fuzzy_matcher::{Pattern, PatternOptions};
+use pluck_core::{Pattern, PatternOptions};
 
 fuzz_target!(|data: &[u8]| {
     // For valid UTF-8, `from_utf8_lossy` returns `Cow::Borrowed`, so

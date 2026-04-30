@@ -1,0 +1,40 @@
+[package]
+name = "pluck-tui"
+description = "pluck-tui engine — render loop, ANSI decoder, key map, input/walker, tmux popup, and the `pluck` binary's CLI surface. Reusable from external binaries (the `pluck` bin, `pluck-clap`, `pluck-py`, `pluck-click`)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pluck_tui"
+path = "src/lib.rs"
+
+[dependencies]
+pluck-core = { workspace = true }
+clap = { workspace = true }
+crossterm = { workspace = true }
+libc = { workspace = true }
+memchr = { workspace = true }
+tempfile = "3"
+unicode-width = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+regex = { workspace = true }
+
+[features]
+# Exposes `tui::bench_api` for the render bench harness. Off by
+# default so downstream library consumers don't see internals they
+# might accidentally depend on.
+bench = []
+
+[[bench]]
+name = "ansi_parse"
+harness = false
+
+[[bench]]
+name = "render"
+harness = false
+required-features = ["bench"]

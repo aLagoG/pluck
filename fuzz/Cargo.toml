@@ -1,5 +1,5 @@
 [package]
-name = "fuzzy-tui-fuzz"
+name = "pluck-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -9,8 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-fuzzy-matcher = { path = "../crates/fuzzy-matcher" }
-fuzzy-tui = { path = "../crates/fuzzy-tui" }
+pluck-core = { path = "../crates/pluck-core" }
+pluck-tui = { path = "../crates/pluck-tui" }
 
 [[bin]]
 name = "pattern_parser"

@@ -1,22 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/fuzzy-matcher",
-    "crates/fuzzy-tui",
-    "crates/fuzzy-matcher-py",
-    "crates/clap-tui",
-    "crates/fuzzy-tui-i",
-    "crates/click-tui-py",
+    "crates/pluck-core",
+    "crates/pluck-tui",
+    "crates/pluck",
+    "crates/pluck-clap",
+    "crates/pluck-py",
+    "crates/pluck-click",
 ]
 # Keep the python crates out of the default `cargo build` — they
 # require the python toolchain. Build explicitly with
-# `cargo build -p fuzzy-matcher-py` / `-p click-tui-py` (or via
-# maturin).
+# `cargo build -p pluck-py` / `-p pluck-click` (or via maturin).
 default-members = [
-    "crates/fuzzy-matcher",
-    "crates/fuzzy-tui",
-    "crates/clap-tui",
-    "crates/fuzzy-tui-i",
+    "crates/pluck-core",
+    "crates/pluck-tui",
+    "crates/pluck",
+    "crates/pluck-clap",
 ]
 # `fuzz/` lives outside the workspace because `libfuzzer-sys` requires
 # the nightly toolchain. Run via `cargo +nightly fuzz run <target>`
@@ -31,7 +30,7 @@ repository = "https://github.com/delagoandres/fuzzy_tui"
 rust-version = "1.75"
 
 [workspace.dependencies]
-fuzzy-matcher = { path = "crates/fuzzy-matcher", version = "0.1.0" }
+pluck-core = { path = "crates/pluck-core", version = "0.1.0" }
 
 # Common third-party crates pinned at the workspace level so the binary and
 # library agree on versions.

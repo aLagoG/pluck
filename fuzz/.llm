@@ -9,10 +9,10 @@ nightly; that's why the root `Cargo.toml` has
 
 | Target | Parses | Source |
 |---|---|---|
-| `pattern_parser` | extended-grammar query strings | `fuzzy_matcher::Pattern::parse` |
-| `tokenizer` | `--nth` range specs + line tokenisation | `fuzzy_matcher::{parse_range, parse_ranges, tokenize, select_fields}` |
-| `ansi_decoder` | ANSI SGR escape sequences | `fuzzy_tui::ansi::Decorated::parse` |
-| `keymap_parser` | `--bind` specs | `fuzzy_tui::keymap::{parse_key, parse_action, parse_bind_spec}` |
+| `pattern_parser` | extended-grammar query strings | `pluck_core::Pattern::parse` |
+| `tokenizer` | `--nth` range specs + line tokenisation | `pluck_core::{parse_range, parse_ranges, tokenize, select_fields}` |
+| `ansi_decoder` | ANSI SGR escape sequences | `pluck_tui::ansi::Decorated::parse` |
+| `keymap_parser` | `--bind` specs | `pluck_tui::keymap::{parse_key, parse_action, parse_bind_spec}` |
 
 ## Setup
 
@@ -52,6 +52,6 @@ optionally a 30-second `cargo +nightly fuzz run <target>` smoke pass.
   cargo-fuzz's `fuzz_target!` macro already prevents the call from
   being optimised out; no need for `black_box` or post-call `len()`
   touches.
-- The fuzz crate depends on `fuzzy-tui` as a *library* (not the
+- The fuzz crate depends on `pluck-tui` as a *library* (not the
   binary). The relevant modules (`ansi`, `keymap`) are public via
-  `crates/fuzzy-tui/src/lib.rs` for exactly this reason.
+  `crates/pluck-tui/src/lib.rs` for exactly this reason.

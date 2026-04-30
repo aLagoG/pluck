@@ -1,4 +1,4 @@
-# fuzzy_tui
+# pluck_tui
 
 A Rust port of [`junegunn/fzf`](https://github.com/junegunn/fzf) — split
 into a reusable library crate and a thin CLI/TUI binary.
@@ -7,9 +7,9 @@ into a reusable library crate and a thin CLI/TUI binary.
 
 ```text
 crates/
-├── fuzzy-matcher/     # library: algorithms, parser, matcher facade
-├── fuzzy-tui/         # binary: CLI flag parsing + interactive TUI
-└── fuzzy-matcher-py/  # PyO3 bindings (excluded from default cargo build)
+├── pluck-core/     # library: algorithms, parser, matcher facade
+├── pluck-tui/         # binary: CLI flag parsing + interactive TUI
+└── pluck-py/  # PyO3 bindings (excluded from default cargo build)
 ```
 
 The library is intentionally UI-free so it can be reused — for example,
@@ -18,7 +18,7 @@ inside another Rust application that needs fuzzy matching.
 
 ## What works today
 
-### Algorithms (`fuzzy_matcher::algo`)
+### Algorithms (`pluck_core::algo`)
 Direct ports of fzf's matchers, score-for-score compatible with the
 upstream Go implementation:
 
@@ -29,7 +29,7 @@ upstream Go implementation:
 
 The 10 cases from upstream `algo_test.go` all pass byte-for-byte.
 
-### Pattern parser (`fuzzy_matcher::pattern`)
+### Pattern parser (`pluck_core::pattern`)
 Extended-mode query language:
 
 | Syntax        | Meaning                       |
@@ -45,7 +45,7 @@ Extended-mode query language:
 | `foo \| bar`  | OR                            |
 | `foo\ bar`    | escaped space (literal)       |
 
-### Matcher façade (`fuzzy_matcher::Matcher`)
+### Matcher façade (`pluck_core::Matcher`)
 Bundles a parsed pattern, scoring tables, and a per-thread scratch
 [`Slab`]. Exposes `match_str`, `match_chars`, `match_many`, and
 `scan_par` (rayon-parallel).
@@ -103,8 +103,8 @@ rolled SIMD `IndexByteTwo` and a streaming sort.
 
 ```sh
 cargo build --release
-cargo test                        # unit + parity (fuzzy-matcher)
-./target/release/fuzzy-tui --filter 'foo | bar' < some_file
+cargo test                        # unit + parity (pluck-core)
+./target/release/pluck-tui --filter 'foo | bar' < some_file
 ```
 
 ## Benchmarks
@@ -142,7 +142,7 @@ break the wall-time numbers users will actually feel — the committed
 ## Library example (Rust)
 
 ```rust
-use fuzzy_matcher::{Matcher, MatcherOptions};
+use pluck_core::{Matcher, MatcherOptions};
 
 let mut m = Matcher::new("'main rs$", MatcherOptions::default());
 let lines = ["src/main.rs", "src/lib.rs", "tests/main.go"];
@@ -155,19 +155,19 @@ for (idx, hit) in hits {
 ## Library example (Python)
 
 ```sh
-cargo build -p fuzzy-matcher-py --release
-cp target/release/libfuzzy_matcher_py.{dylib,so} fuzzy_matcher_py.so 2>/dev/null
+cargo build -p pluck-py --release
+cp target/release/libpluck_py.{dylib,so} pluck_py.so 2>/dev/null
 ```
 
 ```python
-import fuzzy_matcher_py as fm
+import pluck_py as fm
 
 m = fm.Matcher("'main rs$", with_pos=True)
 for idx, hit in m.scan(["src/main.rs", "src/lib.rs", "tests/main.go"]):
     print(idx, hit.score, hit.positions)
 ```
 
-The `fuzzy-matcher-py` crate is excluded from the default workspace
+The `pluck-py` crate is excluded from the default workspace
 build because it requires the Python toolchain. Build it explicitly
-with `cargo build -p fuzzy-matcher-py` (or via `maturin develop` for
+with `cargo build -p pluck-py` (or via `maturin develop` for
 a proper wheel install).

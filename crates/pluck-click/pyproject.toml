@@ -1,0 +1,42 @@
+# PEP 517 build config for the `pluck-click` Python package.
+#
+# Local development:
+#
+#   pip install maturin click
+#   cd crates/pluck-click
+#   maturin develop --release
+#
+# `pluck_click_native` (the cdylib) is the low-level PyO3 module;
+# end users `import pluck_click` (the pure-Python wrapper bundled in
+# `python/pluck_click/`).
+
+[build-system]
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pluck-click"
+description = "Drop a fuzzy-finding TUI in front of any Click CLI."
+requires-python = ">=3.8"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Andres de Lago" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Terminals",
+    "Topic :: System :: Shells",
+]
+dependencies = ["click>=8.0"]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/delagoandres/fuzzy_tui"
+
+[tool.maturin]
+module-name = "pluck_click.pluck_click_native"
+features = ["pyo3/extension-module"]
+manifest-path = "Cargo.toml"
+python-source = "python"

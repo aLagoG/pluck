@@ -167,15 +167,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clap-tui"
-version = "0.1.0"
-dependencies = [
- "clap",
- "crossterm",
- "fuzzy-tui",
-]
-
-[[package]]
 name = "clap_builder"
 version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -204,16 +195,6 @@ name = "clap_lex"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
-
-[[package]]
-name = "click-tui-py"
-version = "0.1.0"
-dependencies = [
- "fuzzy-matcher",
- "fuzzy-tui",
- "pyo3",
- "pyo3-build-config",
-]
 
 [[package]]
 name = "colorchoice"
@@ -384,50 +365,6 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "fuzzy-matcher"
-version = "0.1.0"
-dependencies = [
- "criterion",
- "memchr",
- "rayon",
- "regex",
-]
-
-[[package]]
-name = "fuzzy-matcher-py"
-version = "0.1.0"
-dependencies = [
- "fuzzy-matcher",
- "pyo3",
- "pyo3-build-config",
-]
-
-[[package]]
-name = "fuzzy-tui"
-version = "0.1.0"
-dependencies = [
- "assert_cmd",
- "clap",
- "criterion",
- "crossterm",
- "fuzzy-matcher",
- "libc",
- "memchr",
- "predicates",
- "regex",
- "tempfile",
- "unicode-width",
-]
-
-[[package]]
-name = "fuzzy-tui-i"
-version = "0.1.0"
-dependencies = [
- "clap-tui",
- "fuzzy-tui",
 ]
 
 [[package]]
@@ -706,6 +643,70 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51bae2ac328883f7acdfea3d66a7c35751187f870bc81f94563733a154d7a670"
 dependencies = [
  "plotters-backend",
+]
+
+[[package]]
+name = "pluck"
+version = "0.1.0"
+dependencies = [
+ "assert_cmd",
+ "clap",
+ "pluck-clap",
+ "pluck-tui",
+ "predicates",
+]
+
+[[package]]
+name = "pluck-clap"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crossterm",
+ "pluck-tui",
+]
+
+[[package]]
+name = "pluck-click"
+version = "0.1.0"
+dependencies = [
+ "pluck-core",
+ "pluck-tui",
+ "pyo3",
+ "pyo3-build-config",
+]
+
+[[package]]
+name = "pluck-core"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "memchr",
+ "rayon",
+ "regex",
+]
+
+[[package]]
+name = "pluck-py"
+version = "0.1.0"
+dependencies = [
+ "pluck-core",
+ "pyo3",
+ "pyo3-build-config",
+]
+
+[[package]]
+name = "pluck-tui"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "criterion",
+ "crossterm",
+ "libc",
+ "memchr",
+ "pluck-core",
+ "regex",
+ "tempfile",
+ "unicode-width",
 ]
 
 [[package]]
