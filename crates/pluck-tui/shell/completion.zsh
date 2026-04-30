@@ -1,17 +1,11 @@
-#     ____      ____
-#    / __/___  / __/
-#   / /_/_  / / /_
-#  / __/ / /_/ __/
-# /_/   /___/_/ completion.zsh
-#
-# - $FZF_COMPLETION_TRIGGER   (default: '**')
-# - $FZF_COMPLETION_OPTS      (default: empty)
-# - $FZF_COMPLETION_PATH_OPTS (default: empty)
-# - $FZF_COMPLETION_DIR_OPTS  (default: empty)
+# - $PLUCK_COMPLETION_TRIGGER   (default: '**')
+# - $PLUCK_COMPLETION_OPTS      (default: empty)
+# - $PLUCK_COMPLETION_PATH_OPTS (default: empty)
+# - $PLUCK_COMPLETION_DIR_OPTS  (default: empty)
 
 
 # Both branches of the following `if` do the same thing -- define
-# __fzf_completion_options such that `eval $__fzf_completion_options` sets
+# __pluck_completion_options such that `eval $__pluck_completion_options` sets
 # all options to the same values they currently have. We'll do just that at
 # the bottom of the file after changing options to what we prefer.
 #
@@ -27,9 +21,9 @@ if 'zmodload' 'zsh/parameter' 2>'/dev/null' && (( ${+options} )); then
   #
   # ${(kv)options[@]} expands to array of keys (option names) and values ("on"
   # or "off"). The subsequent expansion# with (j: :) flag joins all elements
-  # together separated by spaces. __fzf_completion_options ends up with a value
+  # together separated by spaces. __pluck_completion_options ends up with a value
   # like this: "options=(shwordsplit off aliases on ...)".
-  __fzf_completion_options="options=(${(j: :)${(kv)options[@]}})"
+  __pluck_completion_options="options=(${(j: :)${(kv)options[@]}})"
 else
   # This branch is much slower because it forks to get the names of all
   # zsh options. It's possible to eliminate this fork but it's not worth the
@@ -38,23 +32,23 @@ else
   () {
     # That `()` above defines an anonymous function. This is essentially a scope
     # for local parameters. We use it to avoid polluting global scope.
-    'local' '__fzf_opt'
-    __fzf_completion_options="setopt"
+    'local' '__pluck_opt'
+    __pluck_completion_options="setopt"
     # `set -o` prints one line for every zsh option. Each line contains option
     # name, some spaces, and then either "on" or "off". We just want option names.
     # Expansion with (@f) flag splits a string into lines. The outer expansion
-    # removes spaces and everything that follow them on every line. __fzf_opt
+    # removes spaces and everything that follow them on every line. __pluck_opt
     # ends up iterating over option names: shwordsplit, aliases, etc.
-    for __fzf_opt in "${(@)${(@f)$(set -o)}%% *}"; do
-      if [[ -o "$__fzf_opt" ]]; then
-        # Option $__fzf_opt is currently on, so remember to set it back on.
-        __fzf_completion_options+=" -o $__fzf_opt"
+    for __pluck_opt in "${(@)${(@f)$(set -o)}%% *}"; do
+      if [[ -o "$__pluck_opt" ]]; then
+        # Option $__pluck_opt is currently on, so remember to set it back on.
+        __pluck_completion_options+=" -o $__pluck_opt"
       else
-        # Option $__fzf_opt is currently off, so remember to set it back off.
-        __fzf_completion_options+=" +o $__fzf_opt"
+        # Option $__pluck_opt is currently off, so remember to set it back off.
+        __pluck_completion_options+=" +o $__pluck_opt"
       fi
     done
-    # The value of __fzf_completion_options here looks like this:
+    # The value of __pluck_completion_options here looks like this:
     # "setopt +o shwordsplit -o aliases ..."
   }
 fi
@@ -77,16 +71,16 @@ fi
 # placing it there fails to disable alias expansion. See #3731.
 if [[ -o interactive ]]; then
 
-# To use custom commands instead of find, override _fzf_compgen_{path,dir}
+# To use custom commands instead of find, override _pluck_compgen_{path,dir}
 #
-#   _fzf_compgen_path() {
+#   _pluck_compgen_path() {
 #     echo "$1"
 #     command find -L "$1" \
 #       -name .git -prune -o -name .hg -prune -o -name .svn -prune -o \( -type d -o -type f -o -type l \) \
 #       -a -not -path "$1" -print 2> /dev/null | sed 's@^\./@@'
 #   }
 #
-#   _fzf_compgen_dir() {
+#   _pluck_compgen_dir() {
 #     command find -L "$1" \
 #       -name .git -prune -o -name .hg -prune -o -name .svn -prune -o -type d \
 #       -a -not -path "$1" -print 2> /dev/null | sed 's@^\./@@'
@@ -99,60 +93,60 @@ if [[ -o interactive ]]; then
 # To modify it, one can edit "common.sh" and run "./update.sh" to apply
 # the changes. See code comments in "common.sh" for the implementation details.
 
-__fzf_defaults() {
-  builtin printf '%s\n' "--height ${FZF_TMUX_HEIGHT:-40%} --min-height 20+ --bind=ctrl-z:ignore $1"
-  command cat "${FZF_DEFAULT_OPTS_FILE-}" 2> /dev/null
-  builtin printf '%s\n' "${FZF_DEFAULT_OPTS-} $2"
+__pluck_defaults() {
+  builtin printf '%s\n' "--height ${PLUCK_TMUX_HEIGHT:-40%} --min-height 20+ --bind=ctrl-z:ignore $1"
+  command cat "${PLUCK_DEFAULT_OPTS_FILE-}" 2> /dev/null
+  builtin printf '%s\n' "${PLUCK_DEFAULT_OPTS-} $2"
 }
 
-__fzf_exec_awk() {
-  if [[ -z ${__fzf_awk-} ]]; then
-    __fzf_awk=awk
+__pluck_exec_awk() {
+  if [[ -z ${__pluck_awk-} ]]; then
+    __pluck_awk=awk
     if [[ $OSTYPE == solaris* && -x /usr/xpg4/bin/awk ]]; then
-      __fzf_awk=/usr/xpg4/bin/awk
+      __pluck_awk=/usr/xpg4/bin/awk
     elif command -v mawk > /dev/null 2>&1; then
       local n x y z d
       IFS=' .' read -r n x y z d <<< $(command mawk -W version 2> /dev/null)
       [[ $n == mawk ]] &&
         (((x * 1000 + y) * 1000 + z >= 1003004)) 2> /dev/null &&
         ((d >= 20230302)) 2> /dev/null &&
-        __fzf_awk=mawk
+        __pluck_awk=mawk
     fi
   fi
-  LC_ALL=C exec "$__fzf_awk" "$@"
+  LC_ALL=C exec "$__pluck_awk" "$@"
 }
 #----END INCLUDE
 
-__fzf_comprun() {
-  if [[ "$(type _fzf_comprun 2>&1)" =~ function ]]; then
-    _fzf_comprun "$@"
-  elif [ -n "${TMUX_PANE-}" ] && { [ "${FZF_TMUX:-0}" != 0 ] || [ -n "${FZF_TMUX_OPTS-}" ]; }; then
+__pluck_comprun() {
+  if [[ "$(type _pluck_comprun 2>&1)" =~ function ]]; then
+    _pluck_comprun "$@"
+  elif [ -n "${TMUX_PANE-}" ] && { [ "${PLUCK_TMUX:-0}" != 0 ] || [ -n "${PLUCK_TMUX_OPTS-}" ]; }; then
     shift
-    if [ -n "${FZF_TMUX_OPTS-}" ]; then
-      fzf-tmux ${(Q)${(Z+n+)FZF_TMUX_OPTS}} -- "$@"
+    if [ -n "${PLUCK_TMUX_OPTS-}" ]; then
+      pluck-tmux ${(Q)${(Z+n+)PLUCK_TMUX_OPTS}} -- "$@"
     else
-      fzf-tmux -d ${FZF_TMUX_HEIGHT:-40%} -- "$@"
+      pluck-tmux -d ${PLUCK_TMUX_HEIGHT:-40%} -- "$@"
     fi
   else
     shift
-    fzf "$@"
+    pluck "$@"
   fi
 }
 
 # Extract the name of the command. e.g. ls; foo=1 ssh **<tab>
-__fzf_extract_command() {
+__pluck_extract_command() {
   # Control completion with the "compstate" parameter, insert and list nothing
   compstate[insert]=
   compstate[list]=
   cmd_word="${(Q)words[1]}"
 }
 
-__fzf_generic_path_completion() {
-  local base lbuf compgen fzf_opts suffix tail dir leftover matches
+__pluck_generic_path_completion() {
+  local base lbuf compgen pluck_opts suffix tail dir leftover matches
   base=$1
   lbuf=$2
   compgen=$3
-  fzf_opts=$4
+  pluck_opts=$4
   suffix=$5
   tail=$6
 
@@ -169,23 +163,23 @@ __fzf_generic_path_completion() {
       [ -z "$dir" ] && dir='.'
       [ "$dir" != "/" ] && dir="${dir/%\//}"
       matches=$(
-        export FZF_DEFAULT_OPTS
-        FZF_DEFAULT_OPTS=$(__fzf_defaults "--reverse --scheme=path" "${FZF_COMPLETION_OPTS-}")
-        unset FZF_DEFAULT_COMMAND FZF_DEFAULT_OPTS_FILE
+        export PLUCK_DEFAULT_OPTS
+        PLUCK_DEFAULT_OPTS=$(__pluck_defaults "--reverse --scheme=path" "${PLUCK_COMPLETION_OPTS-}")
+        unset PLUCK_DEFAULT_COMMAND PLUCK_DEFAULT_OPTS_FILE
         if [[ $compgen =~ dir ]]; then
-          rest=${FZF_COMPLETION_DIR_OPTS-}
+          rest=${PLUCK_COMPLETION_DIR_OPTS-}
         else
-          rest=${FZF_COMPLETION_PATH_OPTS-}
+          rest=${PLUCK_COMPLETION_PATH_OPTS-}
         fi
         if declare -f "$compgen" > /dev/null; then
-          eval "$compgen $(printf %q "$dir")" | __fzf_comprun "$cmd_word" ${(Q)${(Z+n+)fzf_opts}} -q "$leftover" ${(Q)${(Z+n+)rest}}
+          eval "$compgen $(printf %q "$dir")" | __pluck_comprun "$cmd_word" ${(Q)${(Z+n+)pluck_opts}} -q "$leftover" ${(Q)${(Z+n+)rest}}
         else
           if [[ $compgen =~ dir ]]; then
             walker=dir,follow
           else
             walker=file,dir,follow,hidden
           fi
-          __fzf_comprun "$cmd_word" ${(Q)${(Z+n+)fzf_opts}} -q "$leftover" --walker "$walker" --walker-root="$dir" ${(Q)${(Z+n+)rest}} < /dev/tty
+          __pluck_comprun "$cmd_word" ${(Q)${(Z+n+)pluck_opts}} -q "$leftover" --walker "$walker" --walker-root="$dir" ${(Q)${(Z+n+)rest}} < /dev/tty
         fi | while read -r item; do
           item="${item%$suffix}$suffix"
           echo -n -E "${(q)item} "
@@ -203,23 +197,23 @@ __fzf_generic_path_completion() {
   done
 }
 
-_fzf_path_completion() {
-  __fzf_generic_path_completion "$1" "$2" _fzf_compgen_path \
+_pluck_path_completion() {
+  __pluck_generic_path_completion "$1" "$2" _pluck_compgen_path \
     "-m" "" " "
 }
 
-_fzf_dir_completion() {
-  __fzf_generic_path_completion "$1" "$2" _fzf_compgen_dir \
+_pluck_dir_completion() {
+  __pluck_generic_path_completion "$1" "$2" _pluck_compgen_dir \
     "" "/" ""
 }
 
-_fzf_feed_fifo() {
+_pluck_feed_fifo() {
   command rm -f "$1"
   mkfifo "$1"
   cat <&0 > "$1" &|
 }
 
-_fzf_complete() {
+_pluck_complete() {
   setopt localoptions ksh_arrays
   # Split arguments around --
   local args rest str_arg i sep
@@ -243,27 +237,27 @@ _fzf_complete() {
   fi
 
   local fifo lbuf matches post
-  fifo="${TMPDIR:-/tmp}/fzf-complete-fifo-$$"
+  fifo="${TMPDIR:-/tmp}/pluck-complete-fifo-$$"
   lbuf=${rest[0]}
   post="${funcstack[1]}_post"
   type $post > /dev/null 2>&1 || post=cat
 
-  _fzf_feed_fifo "$fifo"
+  _pluck_feed_fifo "$fifo"
   matches=$(
-    FZF_DEFAULT_OPTS=$(__fzf_defaults "--reverse" "${FZF_COMPLETION_OPTS-} $str_arg") \
-    FZF_DEFAULT_OPTS_FILE='' \
-      __fzf_comprun "$cmd_word" "${args[@]}" -q "${(Q)prefix}" < "$fifo" | $post | tr '\n' ' ')
+    PLUCK_DEFAULT_OPTS=$(__pluck_defaults "--reverse" "${PLUCK_COMPLETION_OPTS-} $str_arg") \
+    PLUCK_DEFAULT_OPTS_FILE='' \
+      __pluck_comprun "$cmd_word" "${args[@]}" -q "${(Q)prefix}" < "$fifo" | $post | tr '\n' ' ')
   if [ -n "$matches" ]; then
     LBUFFER="$lbuf$matches"
   fi
   command rm -f "$fifo"
 }
 
-# To use custom hostname lists, override __fzf_list_hosts.
+# To use custom hostname lists, override __pluck_list_hosts.
 # The function is expected to print hostnames, one per line as well as in the
 # desired sorting and with any duplicates removed, to standard output.
-if ! declare -f __fzf_list_hosts > /dev/null; then
-  __fzf_list_hosts() {
+if ! declare -f __pluck_list_hosts > /dev/null; then
+  __pluck_list_hosts() {
     command sort -u \
       <(
         # Note: To make the pathname expansion of "~/.ssh/config.d/*" work
@@ -275,7 +269,7 @@ if ! declare -f __fzf_list_hosts > /dev/null; then
         # when no matching is found.
         setopt GLOB NO_DOT_GLOB CASE_GLOB NO_NOMATCH NULL_GLOB
 
-        __fzf_exec_awk '
+        __pluck_exec_awk '
           # Note: mawk <= 1.3.3-20090705 does not support the POSIX brackets of
           # the form [[:blank:]], and Ubuntu 18.04 LTS still uses this
           # 16-year-old mawk unfortunately.  We need to use [ \t] instead.
@@ -289,7 +283,7 @@ if ! declare -f __fzf_list_hosts > /dev/null; then
         ' ~/.ssh/config ~/.ssh/config.d/* /etc/ssh/ssh_config 2> /dev/null
       ) \
       <(
-        __fzf_exec_awk -F ',' '
+        __pluck_exec_awk -F ',' '
           match($0, /^[][a-zA-Z0-9.,:-]+/) {
             $0 = substr($0, 1, RLENGTH)
             gsub(/[][]|:[^,]*/, "")
@@ -299,7 +293,7 @@ if ! declare -f __fzf_list_hosts > /dev/null; then
         ' ~/.ssh/known_hosts 2> /dev/null
       ) \
       <(
-        __fzf_exec_awk '
+        __pluck_exec_awk '
           {
             sub(/#.*/, "")
             for (i = 2; i <= NF; i++)
@@ -311,72 +305,72 @@ if ! declare -f __fzf_list_hosts > /dev/null; then
   }
 fi
 
-_fzf_complete_telnet() {
-  _fzf_complete +m -- "$@" < <(__fzf_list_hosts)
+_pluck_complete_telnet() {
+  _pluck_complete +m -- "$@" < <(__pluck_list_hosts)
 }
 
 # The first and the only argument is the LBUFFER without the current word that contains the trigger.
 # The current word without the trigger is in the $prefix variable passed from the caller.
-_fzf_complete_ssh() {
+_pluck_complete_ssh() {
   local -a tokens
   tokens=(${(z)1})
   case ${tokens[-1]} in
     -i|-F|-E)
-      _fzf_path_completion "$prefix" "$1"
+      _pluck_path_completion "$prefix" "$1"
       ;;
     *)
       local user
       [[ $prefix =~ @ ]] && user="${prefix%%@*}@"
-      _fzf_complete +m -- "$@" < <(__fzf_list_hosts | __fzf_exec_awk -v user="$user" '{print user $0}')
+      _pluck_complete +m -- "$@" < <(__pluck_list_hosts | __pluck_exec_awk -v user="$user" '{print user $0}')
       ;;
   esac
 }
 
-_fzf_complete_export() {
-  _fzf_complete -m -- "$@" < <(
+_pluck_complete_export() {
+  _pluck_complete -m -- "$@" < <(
     declare -xp | sed 's/=.*//' | sed 's/.* //'
   )
 }
 
-_fzf_complete_unset() {
-  _fzf_complete -m -- "$@" < <(
+_pluck_complete_unset() {
+  _pluck_complete -m -- "$@" < <(
     declare -xp | sed 's/=.*//' | sed 's/.* //'
   )
 }
 
-_fzf_complete_unalias() {
-  _fzf_complete +m -- "$@" < <(
+_pluck_complete_unalias() {
+  _pluck_complete +m -- "$@" < <(
     alias | sed 's/=.*//'
   )
 }
 
-_fzf_complete_kill() {
+_pluck_complete_kill() {
   local transformer
   transformer='
-    if [[ $FZF_KEY =~ ctrl|alt|shift ]] && [[ -n $FZF_NTH ]]; then
-      nths=( ${FZF_NTH//,/ } )
+    if [[ $PLUCK_KEY =~ ctrl|alt|shift ]] && [[ -n $PLUCK_NTH ]]; then
+      nths=( ${PLUCK_NTH//,/ } )
       new_nths=()
       found=0
       for nth in ${nths[@]}; do
-        if [[ $nth = $FZF_CLICK_HEADER_NTH ]]; then
+        if [[ $nth = $PLUCK_CLICK_HEADER_NTH ]]; then
           found=1
         else
           new_nths+=($nth)
         fi
       done
-      [[ $found = 0 ]] && new_nths+=($FZF_CLICK_HEADER_NTH)
+      [[ $found = 0 ]] && new_nths+=($PLUCK_CLICK_HEADER_NTH)
       new_nths=${new_nths[*]}
       new_nths=${new_nths// /,}
       echo "change-nth($new_nths)+change-prompt($new_nths> )"
     else
-      if [[ $FZF_NTH = $FZF_CLICK_HEADER_NTH ]]; then
+      if [[ $PLUCK_NTH = $PLUCK_CLICK_HEADER_NTH ]]; then
         echo "change-nth()+change-prompt(> )"
       else
-        echo "change-nth($FZF_CLICK_HEADER_NTH)+change-prompt($FZF_CLICK_HEADER_WORD> )"
+        echo "change-nth($PLUCK_CLICK_HEADER_NTH)+change-prompt($PLUCK_CLICK_HEADER_WORD> )"
       fi
     fi
   '
-  _fzf_complete -m --header-lines=1 --no-preview --wrap --color fg:dim,nth:regular \
+  _pluck_complete -m --header-lines=1 --no-preview --wrap --color fg:dim,nth:regular \
     --bind "click-header:transform:$transformer" -- "$@" < <(
     command ps -eo user,pid,ppid,start,time,command 2> /dev/null ||
       command ps -eo user,pid,ppid,time,args 2> /dev/null || # For BusyBox
@@ -384,11 +378,11 @@ _fzf_complete_kill() {
   )
 }
 
-_fzf_complete_kill_post() {
-  __fzf_exec_awk '{print $2}'
+_pluck_complete_kill_post() {
+  __pluck_exec_awk '{print $2}'
 }
 
-fzf-completion() {
+pluck-completion() {
   local tokens prefix trigger tail matches lbuf d_cmds cursor_pos cmd_word
   setopt localoptions noshwordsplit noksh_arrays noposixbuiltins
 
@@ -396,12 +390,12 @@ fzf-completion() {
   # http://zsh.sourceforge.net/Doc/Release/Expansion.html#Parameter-Expansion-Flags
   tokens=(${(z)LBUFFER})
   if [ ${#tokens} -lt 1 ]; then
-    zle ${fzf_default_completion:-expand-or-complete}
+    zle ${pluck_default_completion:-expand-or-complete}
     return
   fi
 
   # Explicitly allow for empty trigger.
-  trigger=${FZF_COMPLETION_TRIGGER-'**'}
+  trigger=${PLUCK_COMPLETION_TRIGGER-'**'}
   [[ -z $trigger && ${LBUFFER[-1]} == ' ' ]] && tokens+=("")
 
   # When the trigger starts with ';', it becomes a separate token
@@ -415,7 +409,7 @@ fzf-completion() {
 
   # Trigger sequence given
   if [ ${#tokens} -gt 1 -a "$tail" = "$trigger" ]; then
-    d_cmds=(${=FZF_COMPLETION_DIR_COMMANDS-cd pushd rmdir})
+    d_cmds=(${=PLUCK_COMPLETION_DIR_COMMANDS-cd pushd rmdir})
 
     {
       cursor_pos=$CURSOR
@@ -430,12 +424,12 @@ fzf-completion() {
         zmodload -F zsh/compctl 2>/dev/null
       fi
       # Create a completion widget to access the 'words' array (man zshcompwid)
-      zle -C __fzf_extract_command .complete-word __fzf_extract_command
-      zle __fzf_extract_command
+      zle -C __pluck_extract_command .complete-word __pluck_extract_command
+      zle __pluck_extract_command
     } always {
       CURSOR=$cursor_pos
       # Delete the completion widget
-      zle -D __fzf_extract_command  2>/dev/null
+      zle -D __pluck_extract_command  2>/dev/null
     }
 
     [ -z "$trigger"      ] && prefix=${tokens[-1]} || prefix=${tokens[-1]:0:-${#trigger}}
@@ -444,33 +438,33 @@ fzf-completion() {
     fi
     [ -n "${tokens[-1]}" ] && lbuf=${lbuf:0:-${#tokens[-1]}}
 
-    if eval "noglob type _fzf_complete_${cmd_word} >/dev/null"; then
-      prefix="$prefix" eval _fzf_complete_${cmd_word} ${(q)lbuf}
+    if eval "noglob type _pluck_complete_${cmd_word} >/dev/null"; then
+      prefix="$prefix" eval _pluck_complete_${cmd_word} ${(q)lbuf}
       zle reset-prompt
     elif [ ${d_cmds[(i)$cmd_word]} -le ${#d_cmds} ]; then
-      _fzf_dir_completion "$prefix" "$lbuf"
+      _pluck_dir_completion "$prefix" "$lbuf"
     else
-      _fzf_path_completion "$prefix" "$lbuf"
+      _pluck_path_completion "$prefix" "$lbuf"
     fi
   # Fall back to default completion
   else
-    zle ${fzf_default_completion:-expand-or-complete}
+    zle ${pluck_default_completion:-expand-or-complete}
   fi
 }
 
-[ -z "$fzf_default_completion" ] && {
+[ -z "$pluck_default_completion" ] && {
   binding=$(bindkey '^I')
-  [[ $binding =~ 'undefined-key' ]] || fzf_default_completion=$binding[(s: :w)2]
+  [[ $binding =~ 'undefined-key' ]] || pluck_default_completion=$binding[(s: :w)2]
   unset binding
 }
 
 # Normal widget
-zle     -N   fzf-completion
-bindkey '^I' fzf-completion
+zle     -N   pluck-completion
+bindkey '^I' pluck-completion
 fi
 
 } always {
   # Restore the original options.
-  eval $__fzf_completion_options
-  'unset' '__fzf_completion_options'
+  eval $__pluck_completion_options
+  'unset' '__pluck_completion_options'
 }
