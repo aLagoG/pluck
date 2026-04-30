@@ -1,0 +1,46 @@
+# click-tui-py — context
+
+Python equivalent of `clap-tui`: drops a fuzzy-finding TUI in
+front of any [Click](https://click.palletsprojects.com/) CLI.
+Sister crate to `fuzzy-matcher-py` — same PyO3 + maturin shape,
+different surface.
+
+**Status: planning + scaffolding only.** Real implementation is
+phased out in `ROADMAP.md`.
+
+## Layout
+
+* `Cargo.toml` — `crate-type = ["cdylib"]`, deps on `pyo3 0.22`
+  + `fuzzy-tui` (lib).
+* `src/lib.rs` — PyO3 module `click_tui_native`. Currently empty
+  (phase 1 will populate with `Picker`, `walk_files`, etc.).
+* `pyproject.toml` — maturin backend, `module-name =
+  "click_tui.click_tui_native"`, bundles the pure-Python sources
+  via `python-source = "python"`.
+* `python/click_tui/__init__.py` — public Python surface (stub).
+* `ROADMAP.md` — Click feature inventory, mapping vs `clap-tui`,
+  and implementation phases (1 through 11).
+* `README.md` — quickstart for end users (intended UX).
+
+## Architecture intent
+
+```
+Python user code
+  └─ import click_tui ; click_tui.run(cli)
+       └─ click_tui (Python: Click introspection + picker orchestration)
+            └─ click_tui_native (PyO3 cdylib — picker engine bindings)
+                 └─ fuzzy-tui (Rust lib: tui::run, walk_files)
+```
+
+Same pattern as `fuzzy-matcher-py`: cdylib for the heavy lifting,
+pure-Python for the framework-specific glue.
+
+## Pre-commit
+
+Per the workspace rule: `cargo test -p click-tui-py` (skip until
+real source is here). Skip benches and `bench/e2e.sh` — this
+crate doesn't touch the matcher or fuzzy-tui's hot path; it's
+just a binding layer.
+
+Not in `default-members` (requires the python toolchain). Build
+explicitly via `cargo build -p click-tui-py` or `maturin develop`.

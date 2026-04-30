@@ -6,10 +6,12 @@ members = [
     "crates/fuzzy-matcher-py",
     "crates/clap-tui",
     "crates/fuzzy-tui-i",
+    "crates/click-tui-py",
 ]
-# Keep the python crate out of the default `cargo build` since it
-# requires the python toolchain to be installed. Build it explicitly
-# with `cargo build -p fuzzy-matcher-py` (or via maturin).
+# Keep the python crates out of the default `cargo build` — they
+# require the python toolchain. Build explicitly with
+# `cargo build -p fuzzy-matcher-py` / `-p click-tui-py` (or via
+# maturin).
 default-members = [
     "crates/fuzzy-matcher",
     "crates/fuzzy-tui",
