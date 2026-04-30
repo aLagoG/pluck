@@ -111,7 +111,7 @@ when shipping a feature so the diff shows the gap closing.
 | `--help` preview pane | ✅ | Subcommand picker drives a fuzzy-tui `PreviewProvider` closure that calls `cmd.find_subcommand(name).render_help().to_string()`. Pane placement configurable via `Config::preview_window`. |
 | Cancel-back navigation | ✅ | Esc pops one level: value prompt → re-show args picker; args picker → parent subcommand picker; subcommand picker (non-root) → grandparent; root → cancel. |
 | Re-edit loop on parse failure | ✅ | `clap_tui::run_with_retry(cmd, cfg, parser)` re-enters the picker when clap rejects the assembled argv. |
-| Recap before dispatch | ❌ | Could echo the assembled argv and require Enter to confirm. |
+| Recap before dispatch | ✅ | After the picker assembles argv, `parse` shell-formats it (proper single-quoting), prints to stderr, and asks `run? [y/N]` — defaulting to no so an accidental Enter doesn't fire anything destructive. Disable via `Config::confirm_before_run = false`. |
 
 ## Edge cases & parser modes
 

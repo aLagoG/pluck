@@ -87,6 +87,12 @@ pub struct Config {
     /// mode without modifying argv. `None` disables the env check.
     /// Default: `Some("CLAP_TUI")`.
     pub env_var: Option<String>,
+    /// After the picker assembles an argv, show the equivalent shell
+    /// command and ask the user to confirm before dispatching. The
+    /// prompt defaults to "no" so an accidental Enter doesn't run
+    /// anything destructive. Set to `false` to dispatch immediately
+    /// — useful for read-only CLIs or test harnesses. Default: `true`.
+    pub confirm_before_run: bool,
 }
 
 impl Default for Config {
@@ -103,6 +109,7 @@ impl Default for Config {
                 "-i".to_string(),
             ],
             env_var: Some("CLAP_TUI".to_string()),
+            confirm_before_run: true,
         }
     }
 }
@@ -166,6 +173,9 @@ where
                     std::process::exit(2);
                 }
             });
+        if config.confirm_before_run {
+            confirm_or_exit(&assembled);
+        }
         decode::<C>(assembled)
     } else {
         // Strip any trigger tokens before handing off to clap so the
@@ -1284,6 +1294,43 @@ fn read_line(prompt: &str) -> Result<String, Error> {
     result
 }
 
+/// Render argv as a copy-pasteable POSIX-shell command. Each token
+/// is single-quoted via `fuzzy_tui::tmux::sh_quote`, so spaces and
+/// shell metacharacters in values are safe; the user can paste the
+/// result directly into bash/zsh.
+fn shell_format(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| fuzzy_tui::tmux::sh_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Show the assembled command and prompt y/N (defaulting to no).
+/// On `n` / blank line / Esc / Ctrl-C we exit cleanly with code 0
+/// — the user reviewed and chose not to run, that's not an error.
+fn confirm_or_exit(argv: &[String]) {
+    let preview = shell_format(argv);
+    let _ = writeln!(io::stderr());
+    let _ = writeln!(io::stderr(), "clap-tui: about to run:");
+    let _ = writeln!(io::stderr(), "  {preview}");
+    let answer = match read_line("run? [y/N]: ") {
+        Ok(a) => a,
+        // Esc / Ctrl-C at the prompt = "no" — clean exit.
+        Err(_) => {
+            eprintln!("clap-tui: aborted");
+            std::process::exit(0);
+        }
+    };
+    let yes = matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes",
+    );
+    if !yes {
+        eprintln!("clap-tui: aborted");
+        std::process::exit(0);
+    }
+}
+
 /// Read a non-negative count from the user. Empty input → 1.
 /// Anything that doesn't parse → reprompt.
 fn read_count(prompt: &str) -> Result<usize, Error> {
@@ -1303,6 +1350,25 @@ fn read_count(prompt: &str) -> Result<usize, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_format_quotes_each_token() {
+        // Plain identifier — single-quoted (sh_quote always quotes).
+        assert_eq!(
+            shell_format(&["myapp".into(), "build".into()]),
+            "'myapp' 'build'",
+        );
+        // Spaces and shell metacharacters survive the quoting.
+        assert_eq!(
+            shell_format(&["myapp".into(), "--name".into(), "Hello World".into()]),
+            "'myapp' '--name' 'Hello World'",
+        );
+        // Embedded single quotes get escaped as `'\''`.
+        assert_eq!(
+            shell_format(&["myapp".into(), "it's".into()]),
+            "'myapp' 'it'\\''s'",
+        );
+    }
 
     #[test]
     fn align_columns_pads_to_max_per_column() {

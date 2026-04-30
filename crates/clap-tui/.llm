@@ -28,6 +28,7 @@ pub struct Config {
     preview_window: PreviewWindow,        // default right:50%
     triggers: Vec<String>,                // default ["interactive", "--interactive", "-i"]
     env_var: Option<String>,              // default Some("CLAP_TUI")
+    confirm_before_run: bool,             // default true — show preview + y/N
 }
 
 pub enum Error { Cancelled, Io(io::Error) }
