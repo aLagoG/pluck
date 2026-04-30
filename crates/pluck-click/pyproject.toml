@@ -33,7 +33,7 @@ dependencies = ["click>=8.0"]
 dynamic = ["version"]
 
 [project.urls]
-Repository = "https://github.com/delagoandres/fuzzy_tui"
+Repository = "https://github.com/delagoandres/pluck"
 
 [tool.maturin]
 module-name = "pluck_click.pluck_click_native"

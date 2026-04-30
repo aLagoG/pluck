@@ -33,7 +33,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
-Repository = "https://github.com/delagoandres/fuzzy_tui"
+Repository = "https://github.com/delagoandres/pluck"
 
 [tool.maturin]
 # `module-name` matches the `#[pymodule] fn pluck_py` symbol in
