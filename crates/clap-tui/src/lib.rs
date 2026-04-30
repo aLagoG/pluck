@@ -539,12 +539,6 @@ fn is_trigger_arg(arg: &Arg, triggers: &[String]) -> bool {
     })
 }
 
-/// Sentinel row prepended to the args multi-select so the user can
-/// explicitly accept "no optional args" — fuzzy-tui's multi-select
-/// otherwise falls back to the cursor item when nothing is marked,
-/// which would force at least one selection.
-const NO_ARGS_SENTINEL: &str = "<none — skip optional args>";
-
 /// Default options shared by every picker we open. Centralised so a
 /// terminal that renders the per-rune red highlight subtly still has
 /// the reverse-highlighted cursor row to navigate by. Pulls the
@@ -759,20 +753,30 @@ fn pick_args<'a>(
 ) -> Result<Vec<&'a Arg>, Error> {
     // Build column tuples per entry then align them in a single
     // pass so the `[req]/[opt]` tag and help columns line up across
-    // rows. The sentinel is prepended *after* alignment — it's a
-    // single-line full-width row, not a tabular entry.
-    let aligned = align_columns(entries.iter().map(|e| e.display_columns()).collect());
-    let mut inputs: Vec<String> = vec![NO_ARGS_SENTINEL.to_string()];
-    inputs.extend(aligned);
+    // rows.
+    let inputs = align_columns(entries.iter().map(|e| e.display_columns()).collect());
+
+    // Required entries are *locked* — pre-marked at picker open and
+    // un-toggleable. The renderer draws them with a distinct glyph
+    // so the user can tell them apart from regular Tab marks.
+    let locked_marks: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| if e.is_required() { Some(i) } else { None })
+        .collect();
 
     let opts = InteractiveOptions {
         multi: true,
+        // Strict mark-only acceptance: Enter without any Tab marks
+        // means "no optional args", not "the cursor item".
+        require_marks: true,
+        locked_marks,
         ..picker_opts(
             "args> ",
             vec![
-                "Tab to mark args; Enter to accept; Esc goes back.".to_string(),
-                "Required args are included even if not marked.".to_string(),
-                format!("Pick `{NO_ARGS_SENTINEL}` to skip all optional args."),
+                "Tab to mark args; Enter to accept (no marks = required only).".to_string(),
+                "Required args are locked on (◆) and can't be un-marked.".to_string(),
+                "Esc goes back.".to_string(),
             ],
         )
     };
@@ -781,22 +785,10 @@ fn pick_args<'a>(
         Outcome::Cancelled { .. } => return Err(Error::Cancelled),
     };
 
-    // Sentinel anywhere in the result → user-marked is empty;
-    // required entries still flow through via the auto-include below.
-    let user_marked: Vec<String> = if lines.iter().any(|l| l == NO_ARGS_SENTINEL) {
-        Vec::new()
-    } else {
-        lines.into_iter().map(|l| canonical_label(&l)).collect()
-    };
-
-    // Build the set of labels we actually need to resolve: user-marked
-    // plus every required entry (deduplicated, in entries order).
-    let mut wanted_labels: Vec<String> = user_marked.clone();
-    for e in entries {
-        if e.is_required() && !wanted_labels.contains(&e.label()) {
-            wanted_labels.push(e.label());
-        }
-    }
+    // Locked-on required entries are guaranteed to be in `lines`
+    // (toggle_mark refused to remove them), so no separate
+    // auto-include pass is needed.
+    let wanted_labels: Vec<String> = lines.into_iter().map(|l| canonical_label(&l)).collect();
 
     let mut out = Vec::with_capacity(wanted_labels.len());
     for label in &wanted_labels {

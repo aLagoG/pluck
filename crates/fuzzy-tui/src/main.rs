@@ -936,6 +936,8 @@ fn run_interactive(cli: &Cli) -> ExitCode {
             initial_query,
             scheme: cli.scheme.into(),
             multi: cli.multi,
+            require_marks: false,
+            locked_marks: Vec::new(),
             prompt: cli.prompt.clone(),
             header_lines: cli
                 .header

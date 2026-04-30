@@ -151,6 +151,19 @@ pub struct InteractiveOptions {
     pub initial_query: String,
     pub scheme: Scheme,
     pub multi: bool,
+    /// Multi-select strictness: when `false` (the default, mirrors
+    /// fzf), accepting with nothing marked emits the cursor item.
+    /// When `true`, accepting with nothing marked emits an empty
+    /// selection — only Tab actually marks. Useful when "no items"
+    /// is a meaningful choice the user should be able to express.
+    /// Ignored when `multi: false`.
+    pub require_marks: bool,
+    /// Indices into `inputs` that are *always* marked and *cannot*
+    /// be toggled off. Renders with a distinct glyph so the user can
+    /// tell them apart from regular marks. Useful for "this item is
+    /// non-negotiable, don't let the user un-select it." Out-of-range
+    /// indices are dropped silently. Ignored when `multi: false`.
+    pub locked_marks: Vec<usize>,
     pub prompt: String,
     pub header_lines: Vec<String>,
     pub reverse: bool,
@@ -236,6 +249,8 @@ impl Default for InteractiveOptions {
             initial_query: String::new(),
             scheme: Scheme::Default,
             multi: false,
+            require_marks: false,
+            locked_marks: Vec::new(),
             prompt: "> ".to_string(),
             header_lines: Vec::new(),
             reverse: false,
@@ -350,6 +365,19 @@ pub fn run(inputs: Vec<String>, opts: InteractiveOptions) -> io::Result<Outcome>
     state.decorations = decorations;
     state.displays = displays;
     state.multi = opts.multi;
+    state.require_marks = opts.require_marks;
+    if state.multi {
+        // Locked marks are seeded into both `marks` (so they're
+        // present on accept) and `locked_marks` (so toggle_mark
+        // can refuse to remove them and the renderer can pick a
+        // distinct glyph). Out-of-range / duplicates dropped.
+        let n = state.inputs.len();
+        for i in opts.locked_marks {
+            if i < n && state.locked_marks.insert(i) {
+                state.marks.push(i);
+            }
+        }
+    }
     state.prompt = opts.prompt;
     state.header_lines = opts.header_lines;
     state.reverse = opts.reverse;
@@ -523,9 +551,17 @@ struct State {
     cursor: usize,
     /// Multi-select mode toggle.
     multi: bool,
+    /// In multi-select, when true, accepting with no marks emits an
+    /// empty selection instead of falling back to the cursor item.
+    require_marks: bool,
     /// Indices into `inputs` that the user has marked (Tab). Insertion
     /// order is preserved on accept.
     marks: Vec<usize>,
+    /// Indices into `inputs` that the caller has locked on — Tab is
+    /// a no-op for these, and they render with a distinct glyph.
+    /// Always a strict subset of `marks` (we seed marks from this at
+    /// State construction).
+    locked_marks: std::collections::HashSet<usize>,
     /// Prompt string rendered before the query buffer.
     prompt: String,
     /// Static header lines rendered above the list (or below in reverse).
@@ -641,7 +677,9 @@ impl State {
             hits: Vec::new(),
             cursor: 0,
             multi: false,
+            require_marks: false,
             marks: Vec::new(),
+            locked_marks: std::collections::HashSet::new(),
             prompt: "> ".to_string(),
             header_lines: Vec::new(),
             reverse: false,
@@ -925,12 +963,17 @@ impl State {
     }
 
     /// Toggle the mark for the line currently under the cursor.
-    /// No-op when not in multi mode or when the list is empty.
+    /// No-op when not in multi mode, the list is empty, or the
+    /// cursor item is in `locked_marks` (caller-pinned, mustn't
+    /// be removed).
     fn toggle_mark(&mut self) {
         if !self.multi || self.hits.is_empty() {
             return;
         }
         let idx = self.hits[self.cursor].line_idx;
+        if self.locked_marks.contains(&idx) {
+            return;
+        }
         if let Some(pos) = self.marks.iter().position(|&m| m == idx) {
             self.marks.remove(pos);
         } else {
@@ -938,20 +981,26 @@ impl State {
         }
     }
 
-    /// Lines to emit on accept: every marked line in mark-order, or
-    /// (if nothing marked) the current cursor line.
+    /// Lines to emit on accept: every marked line in mark-order. In
+    /// single-select (or multi-select with `require_marks: false`),
+    /// fall back to the cursor item when nothing is marked. With
+    /// `require_marks: true`, an unmarked accept emits an empty Vec
+    /// — Tab is then the only way to actually select something.
     fn accepted_lines(&self) -> Vec<String> {
-        if self.marks.is_empty() {
-            if self.hits.is_empty() {
-                Vec::new()
-            } else {
-                vec![self.selected_line().to_string()]
-            }
-        } else {
-            self.marks
+        if !self.marks.is_empty() {
+            return self
+                .marks
                 .iter()
                 .map(|&i| self.original_or_visible(i).to_string())
-                .collect()
+                .collect();
+        }
+        if self.multi && self.require_marks {
+            return Vec::new();
+        }
+        if self.hits.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.selected_line().to_string()]
         }
     }
 
@@ -1234,10 +1283,12 @@ fn render_with_cols<W: Write>(
         0
     };
 
-    // Pointer + marker glyphs respect --no-unicode (they're already
-    // ASCII for now, but reserved for future Unicode markers).
+    // Pointer + marker glyphs. Locked marks (caller-pinned, can't
+    // be Tab-toggled) get a distinct glyph so the user can tell
+    // them apart from regular marks at a glance.
     let pointer_glyph = if state.no_unicode { '>' } else { '>' };
     let marker_glyph = if state.no_unicode { '*' } else { '*' };
+    let locked_glyph = if state.no_unicode { '!' } else { '◆' };
 
     // List items, with `gap` blank rows between each pair.
     for slot in 0..list_items_capacity {
@@ -1247,6 +1298,7 @@ fn render_with_cols<W: Write>(
         let Some(hit) = state.hits.get(item_idx) else { continue };
         let cursor_here = item_idx == state.cursor;
         let marked = state.is_marked(hit.line_idx);
+        let locked = state.locked_marks.contains(&hit.line_idx);
 
         // --highlight-line reverses the entire row (under the glyphs
         // and the line text); the per-rune highlight still wins on
@@ -1269,7 +1321,7 @@ fn render_with_cols<W: Write>(
         out.queue(Print(' '))?;
         if marked {
             out.queue(SetForegroundColor(state.theme.marker))?;
-            out.queue(Print(marker_glyph))?;
+            out.queue(Print(if locked { locked_glyph } else { marker_glyph }))?;
             out.queue(ResetColor)?;
             if cursor_here && state.highlight_line {
                 out.queue(SetAttribute(Attribute::Reverse))?;
@@ -1934,6 +1986,19 @@ pub mod bench_api {
         let tiebreaks = default_tiebreaks_for_scheme(opts.scheme);
         let mut state = State::new(inputs, opts.matcher_opts, tiebreaks);
         state.multi = opts.multi;
+    state.require_marks = opts.require_marks;
+    if state.multi {
+        // Locked marks are seeded into both `marks` (so they're
+        // present on accept) and `locked_marks` (so toggle_mark
+        // can refuse to remove them and the renderer can pick a
+        // distinct glyph). Out-of-range / duplicates dropped.
+        let n = state.inputs.len();
+        for i in opts.locked_marks {
+            if i < n && state.locked_marks.insert(i) {
+                state.marks.push(i);
+            }
+        }
+    }
         state.prompt = opts.prompt;
         state.header_lines = opts.header_lines;
         state.reverse = opts.reverse;
