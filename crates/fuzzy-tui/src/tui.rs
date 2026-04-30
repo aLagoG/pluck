@@ -1084,6 +1084,15 @@ fn default_action_for(k: &Key, raw: &KeyEvent) -> Vec<KeyAction> {
         (KeyCode::Char('w'), true) => vec![BackwardKillWord],
         (KeyCode::Char('u'), true) => vec![ClearQuery],
         (KeyCode::Char('z'), true) => vec![Suspend],
+        // Bulk multi-select mark management. Ctrl+A is taken
+        // (BeginningOfLine, readline convention), so:
+        //   Ctrl+S selects every visible item.
+        //   Ctrl+R resets — clears every Tab-mark, leaves locked on.
+        //   Ctrl+T toggles every visible item (locked stay marked).
+        // No-ops outside multi-select mode.
+        (KeyCode::Char('s'), true) => vec![SelectAll],
+        (KeyCode::Char('r'), true) => vec![DeselectAll],
+        (KeyCode::Char('t'), true) => vec![InvertMarks],
         (KeyCode::Char(_), false) => {
             // Self-insert. Pull the character from the *raw* event so
             // we get the original case (Key::from_event lowercases).
@@ -1159,7 +1168,26 @@ fn dispatch_action(state: &mut State, action: &KeyAction) -> Action {
         }
         DeselectAll => {
             if state.multi {
-                state.marks.clear();
+                // Keep locked marks — they're caller-pinned and the
+                // user shouldn't be able to clear them via reset.
+                state.marks.retain(|m| state.locked_marks.contains(m));
+            }
+        }
+        InvertMarks => {
+            if state.multi {
+                let candidates: Vec<usize> =
+                    state.hits.iter().map(|h| h.line_idx).collect();
+                for idx in candidates {
+                    // Locked marks are immutable; skip them.
+                    if state.locked_marks.contains(&idx) {
+                        continue;
+                    }
+                    if let Some(pos) = state.marks.iter().position(|&m| m == idx) {
+                        state.marks.remove(pos);
+                    } else {
+                        state.marks.push(idx);
+                    }
+                }
             }
         }
         Ignore => {}

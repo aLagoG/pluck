@@ -49,8 +49,15 @@ pub enum KeyAction {
     Toggle,
     ToggleUp,
     ToggleDown,
+    /// Mark every visible (i.e. matching the current query) item.
+    /// Locked marks are unaffected; they were already on.
     SelectAll,
+    /// Clear every Tab-mark, leaving locked marks alone — equivalent
+    /// to "reset to the picker's initial state".
     DeselectAll,
+    /// Toggle every visible item: marked items become unmarked,
+    /// unmarked become marked. Locked marks aren't touched.
+    InvertMarks,
     /// No-op — useful for masking a binding (e.g. `--bind ctrl-c:ignore`).
     Ignore,
     /// Walk one entry back in the persistent query history.
@@ -244,6 +251,7 @@ pub fn parse_action(name: &str) -> Option<KeyAction> {
         "toggle-down" | "toggle+down" => ToggleDown,
         "select-all" => SelectAll,
         "deselect-all" => DeselectAll,
+        "invert-marks" | "toggle-all" => InvertMarks,
         "ignore" => Ignore,
         "previous-history" | "prev-history" => PreviousHistory,
         "next-history" => NextHistory,
@@ -311,6 +319,15 @@ mod tests {
         assert!(parse_key("ctrl-").is_none());
         assert!(parse_key("ctrl-foo").is_none());
         assert!(parse_action("frobnicate").is_none());
+    }
+
+    #[test]
+    fn parses_bulk_mark_actions() {
+        assert!(matches!(parse_action("select-all"), Some(KeyAction::SelectAll)));
+        assert!(matches!(parse_action("deselect-all"), Some(KeyAction::DeselectAll)));
+        assert!(matches!(parse_action("invert-marks"), Some(KeyAction::InvertMarks)));
+        // Alias.
+        assert!(matches!(parse_action("toggle-all"), Some(KeyAction::InvertMarks)));
     }
 
     #[test]

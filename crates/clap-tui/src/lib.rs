@@ -776,7 +776,7 @@ fn pick_args<'a>(
             vec![
                 "Tab to mark args; Enter to accept (no marks = required only).".to_string(),
                 "Required args are locked on (◆) and can't be un-marked.".to_string(),
-                "Esc goes back.".to_string(),
+                "Ctrl+S select all · Ctrl+R reset · Ctrl+T invert · Esc goes back.".to_string(),
             ],
         )
     };
