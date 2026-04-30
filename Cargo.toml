@@ -5,6 +5,7 @@ members = [
     "crates/fuzzy-tui",
     "crates/fuzzy-matcher-py",
     "crates/clap-tui",
+    "crates/fuzzy-tui-i",
 ]
 # Keep the python crate out of the default `cargo build` since it
 # requires the python toolchain to be installed. Build it explicitly
@@ -13,6 +14,7 @@ default-members = [
     "crates/fuzzy-matcher",
     "crates/fuzzy-tui",
     "crates/clap-tui",
+    "crates/fuzzy-tui-i",
 ]
 # `fuzz/` lives outside the workspace because `libfuzzer-sys` requires
 # the nightly toolchain. Run via `cargo +nightly fuzz run <target>`

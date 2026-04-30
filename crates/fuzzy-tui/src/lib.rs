@@ -9,6 +9,7 @@
 //! parse untrusted input or are otherwise reusable in isolation.
 
 pub mod ansi;
+pub mod cli;
 pub mod input;
 pub mod keymap;
 pub mod shell_scripts;

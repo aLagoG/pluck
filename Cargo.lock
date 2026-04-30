@@ -413,6 +413,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzzy-tui-i"
+version = "0.1.0"
+dependencies = [
+ "clap-tui",
+ "fuzzy-tui",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

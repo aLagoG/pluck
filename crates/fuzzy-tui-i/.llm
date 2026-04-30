@@ -1,0 +1,48 @@
+# fuzzy-tui-i — context
+
+Tiny launcher binary that drives `fuzzy-tui`'s CLI through
+`clap-tui`'s fuzzy picker. The whole crate is one file:
+
+```rust
+fn main() -> ExitCode {
+    fuzzy_tui::cli::dispatch(clap_tui::parse::<fuzzy_tui::cli::Cli>())
+}
+```
+
+## Why a separate crate
+
+`clap-tui` already depends on `fuzzy-tui`'s library (it uses
+`fuzzy_tui::tui::run` for the picker engine). If `fuzzy-tui`'s
+binary also depended on `clap-tui`, that would form a crate cycle:
+`fuzzy-tui` (lib+bin) → clap-tui → fuzzy-tui (lib). Cargo treats
+lib + bin in the same `Cargo.toml` as one crate, so the cycle is
+real. A separate launcher crate avoids it — `fuzzy-tui-i` depends
+on both, neither depends on it.
+
+## Trigger semantics
+
+Same as any clap-tui consumer (default trigger set):
+
+```
+fuzzy-tui-i interactive    # subcommand-style trigger
+fuzzy-tui-i --interactive
+fuzzy-tui-i -i
+CLAP_TUI=1 fuzzy-tui-i
+```
+
+Without a trigger, falls through to `fuzzy-tui`'s normal flow:
+
+```
+ls /usr/bin | fuzzy-tui-i           # stdin → interactive TUI
+fuzzy-tui-i --filter foo < list     # filter mode
+fuzzy-tui-i --bash                  # print bash key-bindings script
+```
+
+The whole thing is a one-line wrapper around the public
+`fuzzy_tui::cli` surface — no logic of its own.
+
+## Pre-commit
+
+Per the workspace rule: `cargo test -p fuzzy-tui-i`. Skip benches
+and `bench/e2e.sh` — this crate doesn't touch the matcher or
+fuzzy-tui's hot path; it just calls into them.
