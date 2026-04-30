@@ -4,8 +4,8 @@ Drop a fuzzy-finding TUI in front of any [Click](https://click.palletsprojects.c
 CLI. Sister project to [`clap-tui`](../clap-tui) (the Rust/clap
 equivalent); shares the picker engine via PyO3.
 
-**Status: planning + scaffolding only.** See `ROADMAP.md` for the
-feature plan and implementation phases.
+**Status: v1 shipped.** See `ROADMAP.md` for the feature inventory
+and what's still ❌.
 
 ## Intended use
 
@@ -39,12 +39,20 @@ hello -i
 CLICK_TUI=1 hello
 ```
 
-## Install (once implemented)
+## Install
 
 ```
 pip install maturin click
 cd crates/click-tui-py
 maturin develop --release
+```
+
+Then run the bundled demo:
+
+```
+python examples/demo.py interactive
+python examples/demo.py --interactive
+CLICK_TUI=1 python examples/demo.py
 ```
 
 ## Layout

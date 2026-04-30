@@ -12,7 +12,9 @@ the things Click has and Clap doesn't (`prompt=True`, `hide_input`,
 - 🟡 — partially covered (basic support; misses a sub-case).
 - ❌ — not covered.
 
-All entries below are ❌ today — this is a planning doc.
+v1 shipped — phases 1–10 plus most of phase 9. The status legend
+below reflects what's actually wired up; phase 11 (history,
+augment-decorator) is still ❌.
 
 ---
 
@@ -100,119 +102,118 @@ class Config:
 
 ## Subcommand selection (Group / MultiCommand / CommandCollection)
 
-| Click API | clap-tui equivalent | Plan |
+| Click API | clap-tui equivalent | Status |
 |---|---|---|
-| `Group.list_commands(ctx)` | `Command::get_subcommands` | Recursive single-select picker. Click sorts alphabetically by default; user-supplied `list_commands` override is honored. |
-| `Command.get_help(ctx)` | `Command::render_help` | Pre-render per subcommand into a `dict[name, str]`; closure becomes a hashmap lookup in the preview pane. |
-| `Command.short_help` | `Command::get_about` | Second column of the picker. |
-| `Command.help` | `Command::get_long_about` | Optional preview-pane source if `short_help` is empty. |
-| `Command.hidden` | `is_hide_set` | Filter from the picker. |
-| `Command.deprecated` | n/a | Visible but with a `[deprecated]` tag in the third column. |
-| `Group.invoke_without_command` | n/a (Clap-specific) | Add a sentinel row `<run group: …>` so the user can opt to run the group itself with no subcommand. |
-| `Group.chain=True` | n/a (Clap-specific) | Multi-select on the subcommand picker. The selected subcommands run sequentially via Click's chain machinery. |
-| `MultiCommand.subcommand_metavar` | `Command::subcommand_value_name` | Header text. |
-| `CommandCollection` | n/a | Treat as a virtual Group; merge all member groups' subcommands. |
-| Auto-injected `--help` / `--version` | filtered | Filter by name match (`help`, `version`) like clap-tui. |
+| `Group.list_commands(ctx)` | `Command::get_subcommands` | ✅ Recursive single-select picker. |
+| `Command.get_help(ctx)` | `Command::render_help` | ✅ Pre-rendered into a `dict[name, str]`; preview pane lookup. |
+| `Command.short_help` | `Command::get_about` | ✅ Second column via `get_short_help_str`. |
+| `Command.help` | `Command::get_long_about` | ✅ Falls into the preview pane (full help). |
+| `Command.hidden` | `is_hide_set` | ✅ Filtered. |
+| `Command.deprecated` | n/a | 🟡 Tag added on params; subcommand-level tag pending. |
+| `Group.invoke_without_command` | n/a (Clap-specific) | ❌ — sentinel row for "run group itself" not yet added. |
+| `Group.chain=True` | n/a (Clap-specific) | ❌ — multi-select on subcommand picker not yet added. |
+| `MultiCommand.subcommand_metavar` | `Command::subcommand_value_name` | ❌ |
+| `CommandCollection` | n/a | 🟡 Inherits from `MultiCommand` so the existing path works; not explicitly tested. |
+| Auto-injected `--help` / `--version` | filtered | ✅ Filtered by name. |
 
 ## Argument multi-select picker (Parameter)
 
-| Click API | clap-tui equivalent | Plan |
+| Click API | clap-tui equivalent | Status |
 |---|---|---|
-| `Command.get_params(ctx)` | `Command::get_arguments` | Drives the multi-select. |
-| `Parameter.name` | `Arg::get_id` | Used for argv emission. |
-| `Parameter.required` | `is_required_set` | `[req]` tag + locked-mark via fuzzy-tui's `locked_marks`. |
-| `Parameter.hidden` (Option) | `is_hide_set` | Filter from picker. |
-| `Parameter.help` (Option) | `Arg::get_help` | Third column. |
-| `Parameter.metavar` | n/a directly | Use as the display name when set; falls back to `name.upper()`. |
-| `Parameter.opts` / `secondary_opts` | `get_long` / `get_short` | First column = `--long` (or first opt); aliases folded into matchable text. |
-| `Parameter.deprecated` | n/a | `[deprecated]` tag. |
-| Argument vs Option | positional vs named | `Argument` → angle-bracket display `<NAME>`; `Option` → flag display `--name`. |
+| `Command.get_params(ctx)` | `Command::get_arguments` | ✅ Drives the multi-select. |
+| `Parameter.name` | `Arg::get_id` | ✅ Used for argv emission. |
+| `Parameter.required` | `is_required_set` | ✅ `[req]` tag + locked-mark (◆). |
+| `Parameter.hidden` (Option) | `is_hide_set` | ✅ Filtered. |
+| `Parameter.help` (Option) | `Arg::get_help` | ✅ Third column. |
+| `Parameter.metavar` | n/a directly | ✅ Used for `<METAVAR>` display on Arguments. |
+| `Parameter.opts` / `secondary_opts` | `get_long` / `get_short` | ✅ Aliases folded into matchable text. |
+| `Parameter.deprecated` | n/a | ✅ `[deprecated]` tag in the type column. |
+| Argument vs Option | positional vs named | ✅ `<METAVAR>` for arguments, `--name` for options. |
 
 ## Argument value prompts
 
 ### By action type
 
-| Click feature | clap-tui equivalent | Plan |
+| Click feature | clap-tui equivalent | Status |
 |---|---|---|
-| `Option(is_flag=True)` | `ArgAction::SetTrue` | Marked = emit the flag once, no value prompt. |
-| `Option(count=True)` | `ArgAction::Count` | "How many?" prompt → emit N copies. |
-| `Option(multiple=True)` | `ArgAction::Append` | Loop prompt; Esc stops, keeps collected. |
-| `Option(prompt="Foo")` | n/a | Click already prompts. Two policy options (TBD): (a) skip these args entirely in the picker, let Click prompt as usual; (b) drive Click's prompt through our line editor for visual consistency. Recommend (a) for v1. |
-| `Option(hide_input=True, prompt=...)` | n/a | Same as above + treat as masked input — needed for password fields. |
-| `Option(confirmation_prompt=True, prompt=...)` | n/a | Re-prompt + compare. |
+| `Option(is_flag=True)` | `ArgAction::SetTrue` | ✅ Marked = emit flag once, no prompt. |
+| `Option(count=True)` | `ArgAction::Count` | ✅ "How many?" prompt → emit N copies. |
+| `Option(multiple=True)` | `ArgAction::Append` | ✅ Loop prompt; Esc stops, keeps collected. |
+| `Option(prompt="Foo")` | n/a | 🟡 v1 policy: skip in picker, Click prompts at parse. |
+| `Option(hide_input=True, prompt=...)` | n/a | ❌ — masked input not yet wired. |
+| `Option(confirmation_prompt=True, prompt=...)` | n/a | ❌ — falls through to Click. |
 
 ### By type
 
-| Click `ParamType` | clap-tui equivalent | Plan |
+| Click `ParamType` | clap-tui equivalent | Status |
 |---|---|---|
-| `STRING` (default) | free-form | Line editor. |
-| `INT` / `FLOAT` / `BOOL` | free-form | Line editor; type echo in prompt (e.g. `port (integer): `). |
-| `Choice(choices=…)` | `possible_values` | Fuzzy single-select. `case_sensitive` honored via matcher case mode. |
-| `IntRange(min, max)` | n/a | Show range in prompt (e.g. `count (1..100): `); reject out-of-range with reprompt. Same for `FloatRange`. |
-| `Path(file_okay=True, dir_okay=False)` | `ValueHint::FilePath` | Walker for files only. |
-| `Path(file_okay=False, dir_okay=True)` | `ValueHint::DirPath` | Walker for dirs only. |
-| `Path(file_okay=True, dir_okay=True)` | `ValueHint::AnyPath` | Walker for both. |
-| `Path(executable=True)` | `ValueHint::ExecutablePath` | Walker filtered by mode `& 0o111`. |
-| `Path(exists=True)` | n/a | Walker output is filtered to paths that exist (the walker only returns existing entries by construction; just don't add fictitious ones). |
-| `File(mode=…)` | `ValueHint::FilePath` (then Click opens it) | Same as `Path(file_okay=True)` for picking; Click handles the actual `open()`. |
-| `DateTime(formats=…)` | n/a | Show format hint in prompt; let Click validate. |
-| `UUID` | n/a | Free-form with `(uuid)` hint. |
-| `Tuple(…)` | n/a directly | Multi-value prompt; one slot per element of the tuple, each with its own type-specific prompt. |
-| `FuncParamType` (custom) | `value_parser` | Free-form; let Click's converter validate, surface errors via re-edit loop. |
+| `STRING` (default) | free-form | ✅ Line editor. |
+| `INT` / `FLOAT` / `BOOL` | free-form | 🟡 Line editor; type echo in label not yet added. |
+| `Choice(choices=…)` | `possible_values` | ✅ Fuzzy single-select. |
+| `IntRange(min, max)` | n/a | ✅ Range in `[range: a..b]` hint + client-side validation. |
+| `Path(file_okay=True, dir_okay=False)` | `ValueHint::FilePath` | ✅ Walker for files. |
+| `Path(file_okay=False, dir_okay=True)` | `ValueHint::DirPath` | ✅ Walker for dirs. |
+| `Path(file_okay=True, dir_okay=True)` | `ValueHint::AnyPath` | ✅ Walker for both. |
+| `Path(executable=True)` | `ValueHint::ExecutablePath` | ✅ Filtered by `mode & 0o111`. |
+| `Path(exists=True)` | n/a | ✅ Walker only returns existing entries by construction. |
+| `File(mode=…)` | `ValueHint::FilePath` (then Click opens it) | ✅ Walker for files; Click does the open. |
+| `DateTime(formats=…)` | n/a | ❌ — format hint in label not yet shown. |
+| `UUID` | n/a | 🟡 Falls through to free-form (no `(uuid)` hint yet). |
+| `Tuple(…)` | n/a directly | ✅ Per-slot prompts; slot names from `Tuple.types`. |
+| `FuncParamType` (custom) | `value_parser` | 🟡 Free-form; client-side validation only for ranges. Click's converter catches the rest at parse. |
 
 ### Pre-fill hints
 
-| Click | clap-tui | Plan |
+| Click | clap-tui | Status |
 |---|---|---|
-| `Parameter.get_default(ctx)` | `get_default_values` | Show as `[default: X]` in the prompt. Empty input → don't emit; Click uses the default. |
-| `Parameter.envvar` (str or list) | `get_env` | Resolve via `os.environ`; show as `[env $VAR=value]` (or `[env $VAR]` if unset). Multiple env vars → first set wins. |
-| `Parameter.show_envvar` | n/a | Always show in our hint regardless of this flag. |
-| `Parameter.show_choices` | n/a | We always offer the picker for `Choice`; this flag is help-rendering-only in Click. |
+| `Parameter.get_default(ctx)` | `get_default_values` | ✅ `[default: X]` in label. Empty input → skip; Click applies default. |
+| `Parameter.envvar` (str or list) | `get_env` | ✅ `[env $VAR=value]` (resolved) or `[env $VAR]` (unset). |
+| `Parameter.show_envvar` | n/a | ✅ Always shown regardless. |
+| `Parameter.show_choices` | n/a | ✅ Always opens picker for `Choice`. |
 
 ## Argument constraints
 
-| Click feature | clap-tui equivalent | Plan |
+| Click feature | clap-tui equivalent | Status |
 |---|---|---|
-| `nargs=1` (default) | single value | One prompt slot. |
-| `nargs=N` (fixed) | `get_num_args` (max_values) | N prompt slots; metavar list per slot if `Tuple`. |
-| `nargs=-1` (variadic) | `is_trailing_var_arg_set`-ish | Loop until empty (same as `multiple=True`). |
-| `Click.Choice` case sensitivity | n/a | Pass through to the matcher's `CaseMode`. |
-| Argument groups (Click 8 has `argument`-level constraints via callbacks, no first-class groups) | `ArgGroup` | Click doesn't have first-class arg groups. Skip — use callbacks for cross-arg validation, surfaced via re-edit loop. |
-| `Option(envvar=...)` already mentioned above | | |
+| `nargs=1` (default) | single value | ✅ One prompt slot. |
+| `nargs=N` (fixed) | `get_num_args` (max_values) | ✅ N prompt slots; `Tuple.types` names each slot. |
+| `nargs=-1` (variadic) | `is_trailing_var_arg_set`-ish | ✅ Loop until empty (same as `multiple=True`). |
+| `Click.Choice` case sensitivity | n/a | 🟡 Inherits matcher's `CaseMode::Smart`; the flag isn't propagated explicitly. |
+| Argument groups | `ArgGroup` | ❌ Click has no first-class arg groups. |
 
 ## Help & docs
 
-| Item | Plan |
+| Item | Status |
 |---|---|
-| Subcommand help preview pane | `cmd.get_help(ctx)` rendered into a dict, surfaced via `PreviewProvider`. Same approach as clap-tui. |
-| Args picker help text | Per-arg `Option.help`; `get_help_record(ctx)` for the full display tuple. |
-| `[required; default: X; env $V=Y; range: 1..100]` prefill hint | Composed from `required`, `get_default`, `envvar`, range bounds (for `IntRange`/`FloatRange`), `Tuple` element types. |
-| `--help` / `--version` filtering | Filter Click's auto-injected help/version options (recognized by `Option.is_flag` + `name in ("help", "version")`). |
-| Cancel-back navigation | Same as clap-tui: Esc pops one level (value → args picker → subcommand picker → cancel). |
-| Recap before dispatch | Same shell-quoted preview + `y/N` prompt (default no). |
+| Subcommand help preview pane | ✅ `cmd.get_help(ctx)` pre-rendered into a dict; preview lookup. |
+| Args picker help text | ✅ Per-arg `help` in third column. |
+| Pre-fill hint suffix | ✅ Composed from required + default + envvar + range bounds. |
+| `--help` / `--version` filtering | ✅ Filtered by name. |
+| Cancel-back navigation | ✅ Esc pops one level (value → args picker → subcommand picker → cancel). |
+| Recap before dispatch | ✅ Smart shell-quoted preview + `y/N` defaulting to no. |
 
 ## Edge cases & parser modes
 
-| Mode | Plan |
+| Mode | Status |
 |---|---|
-| `Group(chain=True)` | Multi-select on the subcommand picker; assemble a chain like `mycli sub1 sub2 sub3`. Each sub's args picker fires in order. |
-| `Group(invoke_without_command=True)` | Sentinel row `<run group: …>` in the subcommand picker. |
-| `Click.pass_context` / `pass_obj` | TUI-irrelevant — Click handles plumbing. |
-| `confirmation_option` / `password_option` | Decorators expand to `Option(prompt=…, confirmation_prompt=True, hide_input=True)`. Handle through the policy chosen above. |
-| `Context.color` / `Context.terminal_width` | Honor for help-pane rendering only. |
-| `add_help_option=False` on a Command | No `help` to filter; nothing to do. |
+| `Group(chain=True)` | ❌ — single-select on subcommand picker for now. |
+| `Group(invoke_without_command=True)` | ❌ — no sentinel row yet. |
+| `Click.pass_context` / `pass_obj` | ✅ Click handles after dispatch; nothing for us to do. |
+| `confirmation_option` / `password_option` | ❌ — falls through to Click. |
+| `Context.color` / `Context.terminal_width` | n/a — we use fuzzy-tui's render path with the configured `theme`. |
+| `add_help_option=False` on a Command | ✅ No `help` to filter. |
 
 ## UX / polish
 
-| Item | Plan |
+| Item | Status |
 |---|---|
-| Configurable trigger | `click_tui.run(cli, config=Config(triggers=[...], env_var="MYAPP_TUI"))`. |
-| Re-edit loop | After Click rejects the assembled argv, re-show the picker. |
-| History | `~/.cache/click-tui/<program>.history` — same JSONL format clap-tui's roadmap proposes. |
-| Walker root | `Config.walker_root`. |
-| Theming | Pass-through via `Config.theme`. |
-| Shell-quoting in preview | Smart-quote (bare when safe, single-quoted otherwise). Same logic as clap-tui's `shell_quote_smart`. |
-| Tests | Unit-test the pure-Python pieces (introspection → picker entries, argv assembly). Drive the picker via PTY mocking — out of scope for v1 like clap-tui. |
+| Configurable trigger | ✅ `Config.triggers` + `Config.env_var` (default `"CLICK_TUI"`). |
+| Re-edit loop | 🟡 Args-picker re-entry on value-prompt cancel works; Click parse failure → process exits (no full re-edit yet). |
+| History | ❌ — same as clap-tui. |
+| Walker root | ✅ `Config.walker_root`. |
+| Theming | ✅ `Config.theme` (`"dark"` / `"light"` / `"no-color"`). |
+| Shell-quoting in preview | ✅ Smart-quote via `_native.shell_format`. |
+| Tests | 🟡 Native module verified via end-to-end smoke; no pytest harness yet. |
 
 ---
 

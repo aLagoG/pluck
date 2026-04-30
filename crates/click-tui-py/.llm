@@ -5,8 +5,9 @@ front of any [Click](https://click.palletsprojects.com/) CLI.
 Sister crate to `fuzzy-matcher-py` — same PyO3 + maturin shape,
 different surface.
 
-**Status: planning + scaffolding only.** Real implementation is
-phased out in `ROADMAP.md`.
+**Status: v1 shipped** — phases 1–10 plus most of phase 9. Phase
+11 (history, augment-decorator) still ❌. See `ROADMAP.md` for the
+full status matrix.
 
 ## Layout
 
@@ -35,12 +36,29 @@ Python user code
 Same pattern as `fuzzy-matcher-py`: cdylib for the heavy lifting,
 pure-Python for the framework-specific glue.
 
+## Manual verification
+
+No pytest harness yet (out of scope for v1, like clap-tui). To
+sanity-check after a change:
+
+```
+cd crates/click-tui-py
+PATH="$HOME/Library/Python/3.9/bin:$PATH" maturin build --release
+python3 -m venv /tmp/clicktui-test
+PYTHONPATH=$HOME/Library/Python/3.9/lib/python/site-packages \
+    /tmp/clicktui-test/bin/pip install --no-deps --force-reinstall \
+    target/wheels/click_tui-0.1.0-*.whl
+PYTHONPATH=$HOME/Library/Python/3.9/lib/python/site-packages \
+    /tmp/clicktui-test/bin/python examples/demo.py greet --name=World
+```
+
+Or just run the demo with the trigger to drop into the picker.
+
 ## Pre-commit
 
-Per the workspace rule: `cargo test -p click-tui-py` (skip until
-real source is here). Skip benches and `bench/e2e.sh` — this
-crate doesn't touch the matcher or fuzzy-tui's hot path; it's
-just a binding layer.
+Per the workspace rule: `cargo test -p click-tui-py`. Skip benches
+and `bench/e2e.sh` — this crate doesn't touch the matcher or
+fuzzy-tui's hot path; it's just a binding layer.
 
 Not in `default-members` (requires the python toolchain). Build
 explicitly via `cargo build -p click-tui-py` or `maturin develop`.
