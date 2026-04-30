@@ -1294,15 +1294,34 @@ fn read_line(prompt: &str) -> Result<String, Error> {
     result
 }
 
-/// Render argv as a copy-pasteable POSIX-shell command. Each token
-/// is single-quoted via `fuzzy_tui::tmux::sh_quote`, so spaces and
-/// shell metacharacters in values are safe; the user can paste the
-/// result directly into bash/zsh.
+/// Render argv as a copy-pasteable POSIX-shell command. Tokens
+/// composed entirely of shell-safe characters are emitted bare;
+/// anything else (spaces, metacharacters, empty strings) gets
+/// single-quoted via `fuzzy_tui::tmux::sh_quote`. The result is
+/// safe to paste into bash/zsh and reads more like a real command
+/// than the always-quoted form.
 fn shell_format(argv: &[String]) -> String {
     argv.iter()
-        .map(|a| fuzzy_tui::tmux::sh_quote(a))
+        .map(|a| shell_quote_smart(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Bare-when-possible shell quoting. The safe set covers what most
+/// CLIs actually pass: alphanumerics + the punctuation that has no
+/// special meaning to bash/zsh in unquoted argv (`_-+./:,=@%`).
+/// Anything else round-trips through the always-quote helper.
+fn shell_quote_smart(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(is_shell_safe) {
+        s.to_string()
+    } else {
+        fuzzy_tui::tmux::sh_quote(s)
+    }
+}
+
+fn is_shell_safe(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '-' | '+' | '.' | '/' | ':' | ',' | '=' | '@' | '%')
 }
 
 /// Show the assembled command and prompt y/N (defaulting to no).
@@ -1352,22 +1371,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_format_quotes_each_token() {
-        // Plain identifier — single-quoted (sh_quote always quotes).
+    fn shell_format_quotes_only_when_needed() {
+        // Plain identifiers, flag names, numbers, paths, equals
+        // forms — all bare. No quotes anywhere.
         assert_eq!(
-            shell_format(&["myapp".into(), "build".into()]),
-            "'myapp' 'build'",
+            shell_format(&["myapp".into(), "build".into(), "--release".into()]),
+            "myapp build --release",
         );
-        // Spaces and shell metacharacters survive the quoting.
+        assert_eq!(
+            shell_format(&[
+                "cargo".into(),
+                "build".into(),
+                "--profile=release".into(),
+                "src/main.rs".into(),
+                "-vv".into(),
+            ]),
+            "cargo build --profile=release src/main.rs -vv",
+        );
+        // Spaces force quoting on just that token.
         assert_eq!(
             shell_format(&["myapp".into(), "--name".into(), "Hello World".into()]),
-            "'myapp' '--name' 'Hello World'",
+            "myapp --name 'Hello World'",
         );
-        // Embedded single quotes get escaped as `'\''`.
+        // Other shell metacharacters force quoting too.
+        assert_eq!(
+            shell_format(&["sh".into(), "-c".into(), "echo $HOME".into()]),
+            "sh -c 'echo $HOME'",
+        );
+        // Empty strings always get quoted (otherwise they vanish).
+        assert_eq!(shell_format(&["myapp".into(), "".into()]), "myapp ''");
+        // Embedded single quotes still escape as `'\''`.
         assert_eq!(
             shell_format(&["myapp".into(), "it's".into()]),
-            "'myapp' 'it'\\''s'",
+            "myapp 'it'\\''s'",
         );
+    }
+
+    #[test]
+    fn is_shell_safe_covers_common_argv_chars() {
+        // Letters, digits, and the safe punctuation set.
+        for c in "abcXYZ0189_-+./,=@:%".chars() {
+            assert!(is_shell_safe(c), "{c:?} should be shell-safe");
+        }
+        // Anything the shell interprets specially is unsafe.
+        for c in " '\"$`\\!*?[](){}<>|&;#~".chars() {
+            assert!(!is_shell_safe(c), "{c:?} should NOT be shell-safe");
+        }
     }
 
     #[test]
